@@ -1,0 +1,1054 @@
+import logging
+import re
+import unicodedata
+from typing import List, Optional
+
+try:
+    from ..config import settings
+    from ..models.schemas import SalesforceRequestResult
+    from ..utils.url_parser import extract_salesforce_records
+    from .salesforce_client import SalesforceApiError, SalesforceAuthError, SalesforceClient
+    from .slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
+except ImportError:
+    from config import settings
+    from models.schemas import SalesforceRequestResult
+    from services.salesforce_client import SalesforceApiError, SalesforceAuthError, SalesforceClient
+    from services.slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
+    from utils.url_parser import extract_salesforce_records
+
+logger = logging.getLogger(__name__)
+
+salesforce = SalesforceClient()
+slack_svc = SlackService()
+
+_SUPPORTED_TEAMS = {
+    "sdr": "SDR",
+    "partnership": "Partnership",
+    "bussines development": "Business Development",
+    "business development": "Business Development",
+    "customer success": "Customer Success",
+    "e-mkt": "E-mkt",
+    "emkt": "E-mkt",
+    "e mkt": "E-mkt",
+}
+_REASSIGNMENT_TEAMS = {"SDR", "Partnership", "Business Development", "Customer Success"}
+_NON_SDR_REASSIGNMENT_TEAMS = {"Partnership", "Business Development", "Customer Success"}
+_SDR_TASK_TYPES = ("Prospecting", "First Contact Out")
+_NON_SDR_TASK_TYPES = ("Prospecting", "Meeting Scheduled")
+_REQUEST_TYPE_REASSIGNMENT = "Reasignacion Lead/Account"
+_COMPLETE_STATUSES = {"complete", "completed"}
+_NOT_STARTED_STATUSES = {"not started"}
+_EMAIL_RE = r"[A-Z0-9._%+\-']+@[A-Z0-9.\-]+\.[A-Z]{2,}"
+
+
+async def handle_request(
+    text: str,
+    requester_slack_id: Optional[str],
+    channel_id: Optional[str],
+    message_ts: Optional[str],
+) -> None:
+    if not channel_id or not message_ts:
+        logger.info("Evento sin channel_id o message_ts. No se ejecuta flujo Salesforce.")
+        return
+
+    await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
+
+    records = extract_salesforce_records(text)
+    team = detect_team(text)
+    request_type = detect_request_type(text)
+    requested_owner_name = None
+    requested_owner_email = None
+    owner_resolution_error = None
+    if not requester_slack_id:
+        owner_resolution_error = (
+            "No pude identificar al solicitante en Slack desde el campo "
+            "`Solicitud enviada por`."
+        )
+    else:
+        requested_owner_email = await slack_svc.get_user_email(requester_slack_id)
+        requested_owner_email = _normalize_email(requested_owner_email)
+        if not requested_owner_email:
+            owner_resolution_error = (
+                "No pude obtener el email del solicitante en Slack. "
+                "Verifica que el bot tenga el scope `users:read.email`."
+            )
+    results: List[SalesforceRequestResult] = []
+    logger.info(
+        "Owner solicitado resuelto desde Slack: slack_user=%r email=%r",
+        requester_slack_id,
+        requested_owner_email,
+    )
+
+    if not records:
+        results.append(
+            SalesforceRequestResult(
+                record_id="N/A",
+                record_type="generic",
+                record_name="Solicitud Salesforce",
+                url="https://salesforce.com",
+                action="skipped",
+                reason="No detecte URLs de Lead o Account de Salesforce en el mensaje.",
+            )
+        )
+    elif request_type != _REQUEST_TYPE_REASSIGNMENT:
+        reason = (
+            f"Tipo de solicitud {request_type} detectado, pero este bot solo procesa "
+            f"{_REQUEST_TYPE_REASSIGNMENT}."
+            if request_type
+            else f"No detecte tipo de solicitud {_REQUEST_TYPE_REASSIGNMENT} en el mensaje."
+        )
+        for record_type, record_id, record_url in records:
+            results.append(
+                SalesforceRequestResult(
+                    record_id=record_id,
+                    record_type=record_type,
+                    record_name=record_id,
+                    url=record_url,
+                    action="skipped",
+                    reason=reason,
+                )
+            )
+    elif team not in _REASSIGNMENT_TEAMS:
+        reason = (
+            f"Equipo {team} detectado, pero este bot solo procesa SDR, Partnership, "
+            "Business Development y Customer Success."
+            if team
+            else (
+                "No detecte el equipo solicitante. Solo aplico reglas cuando el mensaje "
+                "identifica SDR, Partnership, Business Development o Customer Success."
+            )
+        )
+        for record_type, record_id, record_url in records:
+            results.append(
+                SalesforceRequestResult(
+                    record_id=record_id,
+                    record_type=record_type,
+                    record_name=record_id,
+                    url=record_url,
+                    action="skipped",
+                    reason=reason,
+                )
+            )
+    elif owner_resolution_error:
+        for record_type, record_id, record_url in records:
+            results.append(
+                SalesforceRequestResult(
+                    record_id=record_id,
+                    record_type=record_type,
+                    record_name=record_id,
+                    url=record_url,
+                    action="error",
+                    reason=owner_resolution_error,
+                )
+            )
+    else:
+        for record_type, record_id, record_url in records:
+            try:
+                if team == "SDR":
+                    result = await _handle_sdr_record(
+                        record_type,
+                        record_id,
+                        record_url,
+                        requested_owner_name=requested_owner_name,
+                        requested_owner_email=requested_owner_email,
+                    )
+                else:
+                    result = await _handle_non_sdr_record(
+                        team,
+                        record_type,
+                        record_id,
+                        record_url,
+                        requested_owner_name=requested_owner_name,
+                        requested_owner_email=requested_owner_email,
+                    )
+                results.append(result)
+            except (SalesforceAuthError, SalesforceApiError) as exc:
+                logger.exception("Error Salesforce procesando %s", record_id)
+                results.append(
+                    SalesforceRequestResult(
+                        record_id=record_id,
+                        record_type=record_type,
+                        record_name=record_id,
+                        url=record_url,
+                        action="error",
+                        reason=str(exc),
+                    )
+                )
+            except Exception as exc:
+                logger.exception("Error inesperado procesando %s", record_id)
+                results.append(
+                    SalesforceRequestResult(
+                        record_id=record_id,
+                        record_type=record_type,
+                        record_name=record_id,
+                        url=record_url,
+                        action="error",
+                        reason=f"Error inesperado: {exc}",
+                    )
+                )
+
+    is_successful = bool(results) and all(result.action == "processed" for result in results)
+    await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS if is_successful else EMOJI_ERROR)
+    if not is_successful:
+        rejection_message = _format_rejection_message(results)
+        await slack_svc.post_message(
+            channel_id,
+            rejection_message,
+            thread_ts=message_ts,
+        )
+        manual_forwarded = await slack_svc.forward_to_manual_review(
+            source="BOT_SLACK_SALESFORCE",
+            reason="Salesforce rechazo la solicitud o requiere procesamiento manual.",
+            original_text=text,
+            original_channel=channel_id,
+            message_ts=message_ts,
+            requester_slack_id=requester_slack_id,
+            details=rejection_message,
+        )
+        if not manual_forwarded:
+            await slack_svc.post_message(
+                channel_id,
+                (
+                    "⚠️ No pude reenviar esta solicitud al canal manual "
+                    f"`{settings.slack_manual_review_channel_id}`. Revisa que el bot este "
+                    "agregado al canal y tenga `chat:write`."
+                ),
+                thread_ts=message_ts,
+            )
+
+
+async def _handle_sdr_record(
+    record_type: str,
+    record_id: str,
+    record_url: str,
+    requested_owner_name: Optional[str] = None,
+    requested_owner_email: Optional[str] = None,
+) -> SalesforceRequestResult:
+    object_type = salesforce.resolve_object_type(record_id, record_type)
+    if object_type not in {"Lead", "Account"}:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=record_type,
+            record_name=record_id,
+            url=record_url,
+            action="skipped",
+            reason="SDR solo esta configurado para Leads y Accounts.",
+        )
+
+    record = await salesforce.get_record(record_id, object_type)
+    if not record:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_id,
+            url=record_url,
+            action="error",
+            reason="No encontre el registro en Salesforce.",
+        )
+
+    record_name = record.get("Name") or record_id
+    current_owner_id = record.get("OwnerId")
+    current_owner_name = _nested_name(record.get("Owner")) or current_owner_id or "desconocido"
+    if not current_owner_id:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="error",
+            reason="El registro no tiene OwnerId disponible.",
+        )
+
+    recent_activity = await salesforce.find_recent_owner_activity(
+        record_id=record_id,
+        object_type=object_type,
+        owner_id=current_owner_id,
+        days=salesforce_activity_window_days(),
+    )
+    if recent_activity:
+        activity_label = _activity_label(recent_activity)
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="skipped",
+            reason=(
+                "Rechazado: el Owner actual "
+                f"{current_owner_name} tiene Activity en los ultimos "
+                f"{salesforce_activity_window_days()} dias ({activity_label})."
+            ),
+        )
+
+    tasks = await salesforce.get_reassignment_tasks(
+        record_id,
+        object_type,
+        _SDR_TASK_TYPES,
+        days=salesforce_activity_window_days(),
+    )
+    candidate = await _find_sdr_owner_candidate(tasks)
+    if not candidate:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="skipped",
+            reason=await _sdr_validation_rejection_reason(tasks),
+        )
+
+    validation_user = candidate["validation_user"]
+    assigned_user = candidate["assigned_user"]
+    new_owner = await _resolve_sdr_assignment_owner(
+        requested_owner_name=requested_owner_name,
+        requested_owner_email=requested_owner_email,
+    )
+    if not new_owner:
+        owner_source = _owner_lookup_source(requested_owner_name, requested_owner_email)
+        logger.warning("No se resolvio owner solicitado desde Slack: %s", owner_source)
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="error",
+            reason=(
+                "BOT_SLACK_SALESFORCE: no encontre un usuario activo en Salesforce con "
+                f"{owner_source}.{_owner_fallback_note(requested_owner_name, requested_owner_email)}"
+            ),
+        )
+
+    new_owner_id = new_owner["Id"]
+    new_owner_name = new_owner.get("Name") or new_owner_id
+    validation_user_name = validation_user.get("Name") or validation_user.get("Id") or "desconocido"
+    assigned_user_name = assigned_user.get("Name") or assigned_user.get("Id") or "desconocido"
+    if new_owner_id == current_owner_id:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="processed",
+            reason=(
+                f"Validado para SDR. El registro ya pertenece a {new_owner_name}; "
+                "no fue necesario actualizar OwnerId."
+            ),
+        )
+
+    updated = await salesforce.update_record_owner(record_id, new_owner_id, object_type)
+    if not updated:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="error",
+            reason=f"No se pudo asignar el registro a {new_owner_name}.",
+        )
+
+    return SalesforceRequestResult(
+        record_id=record_id,
+        record_type=object_type,
+        record_name=record_name,
+        url=record_url,
+        action="processed",
+        reason=(
+            f"Asignado a {new_owner_name}. Validado Prospecting Complete y "
+            "First Contact Out de los ultimos "
+            f"{salesforce_activity_window_days()} dias creados por {validation_user_name}. "
+            f"Assigned To del FCO validado con titulo permitido: {assigned_user_name}."
+        ),
+        )
+
+
+async def _handle_non_sdr_record(
+    team: str,
+    record_type: str,
+    record_id: str,
+    record_url: str,
+    requested_owner_name: Optional[str] = None,
+    requested_owner_email: Optional[str] = None,
+) -> SalesforceRequestResult:
+    object_type = salesforce.resolve_object_type(record_id, record_type)
+    if object_type not in {"Lead", "Account"}:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=record_type,
+            record_name=record_id,
+            url=record_url,
+            action="skipped",
+            reason=f"{team} solo esta configurado para Leads y Accounts.",
+        )
+
+    record = await salesforce.get_record(record_id, object_type)
+    if not record:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_id,
+            url=record_url,
+            action="error",
+            reason="No encontre el registro en Salesforce.",
+        )
+
+    record_name = record.get("Name") or record_id
+    current_owner_id = record.get("OwnerId")
+    current_owner_name = _nested_name(record.get("Owner")) or current_owner_id or "desconocido"
+    if not current_owner_id:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="error",
+            reason="El registro no tiene OwnerId disponible.",
+        )
+
+    recent_activity = await salesforce.find_recent_owner_activity(
+        record_id=record_id,
+        object_type=object_type,
+        owner_id=current_owner_id,
+        days=salesforce_activity_window_days(),
+    )
+    if recent_activity:
+        activity_label = _activity_label(recent_activity)
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="skipped",
+            reason=(
+                "Rechazado: el Owner actual "
+                f"{current_owner_name} tiene Activity en los ultimos "
+                f"{salesforce_activity_window_days()} dias ({activity_label})."
+            ),
+        )
+
+    new_owner = await _resolve_requested_assignment_owner(
+        requested_owner_name=requested_owner_name,
+        requested_owner_email=requested_owner_email,
+    )
+    if not new_owner:
+        owner_source = _requested_owner_lookup_source(requested_owner_name, requested_owner_email)
+        logger.warning("No se resolvio owner solicitado desde Slack: %s", owner_source)
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="error",
+            reason=(
+                "BOT_SLACK_SALESFORCE: no encontre un usuario activo en Salesforce con "
+                f"{owner_source}. Para {team}, el owner solicitante es obligatorio."
+            ),
+        )
+
+    new_owner_id = new_owner["Id"]
+    new_owner_name = new_owner.get("Name") or new_owner_id
+    tasks = await salesforce.get_reassignment_tasks(
+        record_id,
+        object_type,
+        _NON_SDR_TASK_TYPES,
+        days=salesforce_activity_window_days(),
+    )
+    candidate = _find_non_sdr_owner_candidate(tasks, new_owner_id)
+    if not candidate:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="skipped",
+            reason=_non_sdr_validation_rejection_reason(tasks, new_owner_id, new_owner_name, team),
+        )
+
+    if new_owner_id == current_owner_id:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="processed",
+            reason=(
+                f"Validado para {team}. El registro ya pertenece a {new_owner_name}; "
+                "no fue necesario actualizar OwnerId."
+            ),
+        )
+
+    updated = await salesforce.update_record_owner(record_id, new_owner_id, object_type)
+    if not updated:
+        return SalesforceRequestResult(
+            record_id=record_id,
+            record_type=object_type,
+            record_name=record_name,
+            url=record_url,
+            action="error",
+            reason=f"No se pudo asignar el registro a {new_owner_name}.",
+        )
+
+    prospecting_status = candidate["prospecting_task"].get("Status") or "sin status"
+    meeting_status = candidate["meeting_task"].get("Status") or "sin status"
+    return SalesforceRequestResult(
+        record_id=record_id,
+        record_type=object_type,
+        record_name=record_name,
+        url=record_url,
+        action="processed",
+        reason=(
+            f"Asignado a {new_owner_name}. Validado para {team}: Prospecting "
+            f"{prospecting_status} y Meeting Scheduled {meeting_status}, ambos asignados "
+            "al owner solicitante."
+        ),
+    )
+
+
+async def _resolve_sdr_assignment_owner(
+    requested_owner_name: Optional[str] = None,
+    requested_owner_email: Optional[str] = None,
+) -> Optional[dict]:
+    if requested_owner_email:
+        return await salesforce.find_active_user(email=requested_owner_email)
+
+    return None
+
+
+async def _resolve_requested_assignment_owner(
+    requested_owner_name: Optional[str] = None,
+    requested_owner_email: Optional[str] = None,
+) -> Optional[dict]:
+    if requested_owner_email:
+        return await salesforce.find_active_user(email=requested_owner_email)
+
+    return None
+
+
+def _owner_lookup_source(
+    requested_owner_name: Optional[str],
+    requested_owner_email: Optional[str],
+) -> str:
+    if requested_owner_email:
+        return f"email de Slack del solicitante `{requested_owner_email}`"
+    return "email de Slack del solicitante"
+
+
+def _owner_fallback_note(
+    requested_owner_name: Optional[str],
+    requested_owner_email: Optional[str],
+) -> str:
+    return ""
+
+
+def _requested_owner_lookup_source(
+    requested_owner_name: Optional[str],
+    requested_owner_email: Optional[str],
+) -> str:
+    if requested_owner_email:
+        return f"email de Slack del solicitante `{requested_owner_email}`"
+    return "email del solicitante en Slack"
+
+
+async def _find_sdr_owner_candidate(tasks: List[dict]) -> Optional[dict]:
+    prospecting_tasks = [
+        task
+        for task in tasks
+        if _normalized(_task_type_value(task)) == "prospecting"
+        and _normalized(task.get("Status")) in _COMPLETE_STATUSES
+        and _task_creator_id(task)
+    ]
+    first_contact_tasks = [
+        task
+        for task in tasks
+        if _normalized(_task_type_value(task)) == "first contact out"
+        and task.get("OwnerId")
+        and _task_creator_id(task)
+    ]
+
+    inactive_matches = 0
+    for prospecting in prospecting_tasks:
+        creator_id = _task_creator_id(prospecting)
+        first_contact = next(
+            (task for task in first_contact_tasks if _task_creator_id(task) == creator_id),
+            None,
+        )
+        if not first_contact:
+            continue
+
+        validation_user = await salesforce.get_user(creator_id)
+        assigned_user = await salesforce.get_user(first_contact["OwnerId"])
+        if not validation_user or not validation_user.get("IsActive"):
+            inactive_matches += 1
+            continue
+        if not _user_is_active_allowed_fco_assignee(assigned_user):
+            inactive_matches += 1
+            continue
+
+        return {
+            "validation_user": validation_user,
+            "assigned_user": assigned_user,
+            "prospecting_task": prospecting,
+            "first_contact_task": first_contact,
+        }
+
+    if inactive_matches:
+        logger.info("Se encontraron matches SDR, pero algun usuario no cumple actividad/perfil.")
+    return None
+
+
+def _find_non_sdr_owner_candidate(tasks: List[dict], requested_owner_id: str) -> Optional[dict]:
+    prospecting_tasks = [
+        task
+        for task in tasks
+        if _normalized(_task_type_value(task)) == "prospecting"
+        and _task_owner_id(task) == requested_owner_id
+        and _normalized(task.get("Status")) in _COMPLETE_STATUSES
+    ]
+    meeting_tasks = [
+        task
+        for task in tasks
+        if _normalized(_task_type_value(task)) == "meeting scheduled"
+        and _task_owner_id(task) == requested_owner_id
+        and _normalized(task.get("Status")) in (_COMPLETE_STATUSES | _NOT_STARTED_STATUSES)
+    ]
+
+    if not prospecting_tasks or not meeting_tasks:
+        return None
+
+    return {
+        "prospecting_task": prospecting_tasks[0],
+        "meeting_task": meeting_tasks[0],
+    }
+
+
+def _non_sdr_validation_rejection_reason(
+    tasks: List[dict],
+    requested_owner_id: str,
+    requested_owner_name: str,
+    team: str,
+) -> str:
+    prospecting_tasks = [
+        task for task in tasks if _normalized(_task_type_value(task)) == "prospecting"
+    ]
+    meeting_tasks = [
+        task for task in tasks if _normalized(_task_type_value(task)) == "meeting scheduled"
+    ]
+    owner_prospecting = [
+        task for task in prospecting_tasks if _task_owner_id(task) == requested_owner_id
+    ]
+    owner_meeting = [
+        task for task in meeting_tasks if _task_owner_id(task) == requested_owner_id
+    ]
+    both_not_started = _has_not_started_prospecting_and_meeting(
+        owner_prospecting,
+        owner_meeting,
+    )
+
+    reasons: List[str] = []
+    if not prospecting_tasks:
+        reasons.append(
+            "Prospecting: no encontre la tarea relacionada al registro en los ultimos "
+            f"{salesforce_activity_window_days()} dias."
+        )
+    elif not owner_prospecting:
+        reasons.append(
+            f"Prospecting: existe, pero no esta asignada al owner solicitante {requested_owner_name}."
+        )
+    elif both_not_started:
+        pass
+    elif not any(_normalized(task.get("Status")) in _COMPLETE_STATUSES for task in owner_prospecting):
+        reasons.append(
+            "Prospecting: debe estar Complete/Completed para "
+            f"{team}; encontre {_task_statuses(owner_prospecting)}."
+        )
+
+    if not meeting_tasks:
+        reasons.append(
+            "Meeting Scheduled: no encontre la tarea relacionada al registro en los ultimos "
+            f"{salesforce_activity_window_days()} dias."
+        )
+    elif not owner_meeting:
+        reasons.append(
+            "Meeting Scheduled: existe, pero no esta asignada al owner solicitante "
+            f"{requested_owner_name}."
+        )
+    elif both_not_started:
+        pass
+    elif not any(
+        _normalized(task.get("Status")) in (_COMPLETE_STATUSES | _NOT_STARTED_STATUSES)
+        for task in owner_meeting
+    ):
+        reasons.append(
+            "Meeting Scheduled: debe estar Complete/Completed o Not Started para "
+            f"{team}; encontre {_task_statuses(owner_meeting)}."
+        )
+
+    if both_not_started:
+        reasons.append(
+            "Prospecting y Meeting Scheduled: ambas estan Not Started; en esta condicion no se asigna."
+        )
+
+    if not reasons:
+        return (
+            f"No se pudo validar la combinacion requerida para {team}: Prospecting "
+            "Complete/Completed y Meeting Scheduled Complete/Completed o Not Started, ambas "
+            f"asignadas a {requested_owner_name}."
+        )
+
+    return "\n".join(f"- {reason}" for reason in reasons)
+
+
+def _has_not_started_prospecting_and_meeting(
+    prospecting_tasks: List[dict],
+    meeting_tasks: List[dict],
+) -> bool:
+    return bool(
+        prospecting_tasks
+        and meeting_tasks
+        and any(_normalized(task.get("Status")) in _NOT_STARTED_STATUSES for task in prospecting_tasks)
+        and any(_normalized(task.get("Status")) in _NOT_STARTED_STATUSES for task in meeting_tasks)
+    )
+
+
+async def _sdr_validation_rejection_reason(tasks: List[dict]) -> str:
+    prospecting_tasks = [
+        task for task in tasks if _normalized(_task_type_value(task)) == "prospecting"
+    ]
+    first_contact_tasks = [
+        task for task in tasks if _normalized(_task_type_value(task)) == "first contact out"
+    ]
+    valid_prospecting = [
+        task
+        for task in prospecting_tasks
+        if _normalized(task.get("Status")) in _COMPLETE_STATUSES and _task_creator_id(task)
+    ]
+    valid_first_contact = [
+        task
+        for task in first_contact_tasks
+        if task.get("OwnerId") and _task_creator_id(task)
+    ]
+
+    reasons: List[str] = []
+    if not valid_prospecting:
+        reasons.append(f"Prospecting: {_invalid_prospecting_reason(prospecting_tasks)}")
+    if not valid_first_contact:
+        reasons.append(f"First Contact Out: {_invalid_first_contact_reason(first_contact_tasks)}")
+
+    if valid_prospecting and valid_first_contact:
+        match = next(
+            (
+                (prospecting, first_contact)
+                for prospecting in valid_prospecting
+                for first_contact in valid_first_contact
+                if _task_creator_id(prospecting) == _task_creator_id(first_contact)
+            ),
+            None,
+        )
+        if not match:
+            reasons.append(
+                "Prospecting y First Contact Out: no fueron creados por el mismo usuario."
+            )
+        else:
+            prospecting, first_contact = match
+            validation_user = await salesforce.get_user(_task_creator_id(prospecting))
+            assigned_user = await salesforce.get_user(first_contact["OwnerId"])
+            if not validation_user or not validation_user.get("IsActive"):
+                reasons.append(
+                    "Prospecting: el usuario que creo la validacion no esta activo en Salesforce."
+                )
+            if not assigned_user or not assigned_user.get("IsActive"):
+                reasons.append(
+                    "First Contact Out: el usuario asignado en Assigned To no esta activo en Salesforce."
+                )
+            elif not _user_has_allowed_fco_assignee_title(assigned_user):
+                reasons.append(
+                    "First Contact Out: el usuario asignado en Assigned To debe figurar como "
+                    f"{_allowed_fco_assignee_titles_label()} en Salesforce."
+                )
+
+    if not reasons:
+        return "No se pudo validar la combinacion SDR requerida."
+
+    return "\n".join(f"- {reason}" for reason in reasons)
+
+
+def _invalid_prospecting_reason(tasks: List[dict]) -> str:
+    if not tasks:
+        return (
+            "no encontre una tarea Prospecting relacionada al registro en los ultimos "
+            f"{salesforce_activity_window_days()} dias."
+        )
+
+    statuses = _task_statuses(tasks)
+    if not any(_normalized(task.get("Status")) in _COMPLETE_STATUSES for task in tasks):
+        return f"debe estar en Status Complete; encontre {statuses}."
+
+    return "la tarea existe, pero no tiene creador disponible para compararla."
+
+
+def _invalid_first_contact_reason(tasks: List[dict]) -> str:
+    if not tasks:
+        return (
+            "no encontre una tarea First Contact Out relacionada al registro en los ultimos "
+            f"{salesforce_activity_window_days()} dias."
+        )
+
+    if not any(task.get("OwnerId") for task in tasks):
+        return "debe tener Assigned To disponible."
+
+    return "la tarea existe, pero no tiene creador disponible para compararla."
+
+
+def _task_statuses(tasks: List[dict]) -> str:
+    statuses = sorted({str(task.get("Status") or "sin status") for task in tasks})
+    return ", ".join(statuses)
+
+
+def detect_team(text: str) -> Optional[str]:
+    field_team = _extract_team_from_field(text)
+    if field_team:
+        return field_team
+
+    normalized = _normalized(text)
+    for alias, label in _SUPPORTED_TEAMS.items():
+        pattern = rf"(^|[^a-z0-9]){re.escape(alias)}([^a-z0-9]|$)"
+        if re.search(pattern, normalized):
+            return label
+    return None
+
+
+def _extract_team_from_field(text: str) -> Optional[str]:
+    for line in (text or "").splitlines():
+        if ":" not in line:
+            continue
+
+        label, value = line.split(":", 1)
+        normalized_label = _normalized_for_match(label)
+        if normalized_label not in {
+            "area",
+            "b2b area",
+            "a que departamento perteneces",
+            "que departamento perteneces",
+        }:
+            continue
+
+        return _canonical_team(value)
+
+    return None
+
+
+def _canonical_team(value: object) -> Optional[str]:
+    normalized = _normalized(value)
+    for alias, label in _SUPPORTED_TEAMS.items():
+        pattern = rf"(^|[^a-z0-9]){re.escape(alias)}([^a-z0-9]|$)"
+        if re.search(pattern, normalized):
+            return label
+    return None
+
+
+def detect_request_type(text: str) -> Optional[str]:
+    normalized = _normalized_for_match(text)
+    if "reasignacion lead account" in normalized:
+        return _REQUEST_TYPE_REASSIGNMENT
+    return None
+
+
+def extract_owner_name(text: str) -> Optional[str]:
+    return (
+        _extract_owner_field_value(text, "OWNER_NAME")
+        or _extract_observations_owner_name(text)
+    )
+
+
+def extract_owner_email(text: str) -> Optional[str]:
+    pattern = rf"\bOWNER_EMAIL\b[\s*_`~]*[:=\-]?[\s*_`~]*(?:<mailto:)?({_EMAIL_RE})"
+    match = re.search(pattern, text or "", flags=re.IGNORECASE)
+    if not match:
+        return None
+    return match.group(1).strip().lower()
+
+
+def _extract_owner_field_value(text: str, field_name: str) -> Optional[str]:
+    pattern = rf"\b{re.escape(field_name)}\b[\s*_`~]*[:=\-]?[\s*_`~]*(.+)"
+    match = re.search(pattern, text or "", flags=re.IGNORECASE)
+    if not match:
+        return None
+
+    value = match.group(1).splitlines()[0].strip()
+    value = re.split(r"\s+\bOWNER_(?:NAME|EMAIL)\b[\s*_`~]*[:=\-]?", value, maxsplit=1, flags=re.IGNORECASE)[0]
+    value = value.strip(" \t*_`~")
+    return value or None
+
+
+def _extract_observations_owner_name(text: str) -> Optional[str]:
+    lines = [line.strip() for line in (text or "").splitlines()]
+    for index, line in enumerate(lines):
+        match = re.search(
+            r"\bObservaciones(?:\s+Generales)?\b[\s*_`~]*[:=\-]?[\s*_`~]*(.*)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            continue
+
+        value = match.group(1).strip(" \t*_`~")
+        if _looks_like_owner_name(value):
+            return value
+
+        for next_line in lines[index + 1 :]:
+            value = next_line.strip(" \t*_`~")
+            if _looks_like_owner_name(value):
+                return value
+
+    return None
+
+
+def _looks_like_owner_name(value: str) -> bool:
+    normalized = _normalized(value)
+    if not normalized:
+        return False
+
+    rejected_fragments = {
+        "por favor",
+        "asignar",
+        "cuenta",
+        "lead",
+        "account",
+        "mi nombre",
+        "mombre",
+        "gracias",
+    }
+    if any(fragment in normalized for fragment in rejected_fragments):
+        return False
+
+    words = normalized.split()
+    if not 2 <= len(words) <= 5:
+        return False
+
+    return bool(re.fullmatch(r"[a-z]+(?: [a-z]+){1,4}", normalized))
+
+
+def salesforce_activity_window_days() -> int:
+    return max(1, int(settings.salesforce_activity_window_days))
+
+
+def _normalize_email(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+
+    cleaned = str(value).strip().strip(".,;").strip("<>")
+    if cleaned.startswith("mailto:"):
+        cleaned = cleaned[7:]
+    if "|" in cleaned:
+        cleaned = cleaned.split("|", 1)[0]
+    return cleaned.strip().strip(".,;").lower() or None
+
+
+def _normalized(value: object) -> str:
+    return re.sub(r"\s+", " ", _without_accents(value)).strip().lower()
+
+
+def _normalized_for_match(value: object) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", _without_accents(value).lower()).strip()
+
+
+def _without_accents(value: object) -> str:
+    normalized = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(char for char in normalized if not unicodedata.combining(char))
+
+
+def _nested_name(value: object) -> Optional[str]:
+    if isinstance(value, dict):
+        return value.get("Name")
+    return None
+
+
+def _task_type_value(task: dict) -> object:
+    if task.get("TaskTypeValue"):
+        return task["TaskTypeValue"]
+    for key in ("Type", "Type_of_Task__c", "Task_Type__c"):
+        if task.get(key):
+            return task[key]
+    for key, value in task.items():
+        normalized_key = _normalized_for_match(key)
+        if "type task" in normalized_key or "task type" in normalized_key:
+            if value:
+                return value
+    return None
+
+
+def _task_creator_id(task: dict) -> Optional[str]:
+    return task.get("CreatedById")
+
+
+def _task_owner_id(task: dict) -> Optional[str]:
+    return task.get("OwnerId")
+
+
+def _user_is_active_allowed_fco_assignee(user: Optional[dict]) -> bool:
+    return bool(user and user.get("IsActive") and _user_has_allowed_fco_assignee_title(user))
+
+
+def _user_has_allowed_fco_assignee_title(user: dict) -> bool:
+    labels = [
+        user.get("Title"),
+        _nested_name(user.get("Profile")),
+        _nested_name(user.get("UserRole")),
+    ]
+    allowed_titles = _allowed_fco_assignee_titles()
+    return any(_normalized(label) in allowed_titles for label in labels)
+
+
+def _allowed_fco_assignee_titles() -> set[str]:
+    return {
+        _normalized(title)
+        for title in settings.salesforce_fco_allowed_assignee_titles.split(",")
+        if title.strip()
+    }
+
+
+def _allowed_fco_assignee_titles_label() -> str:
+    titles = [
+        title.strip()
+        for title in settings.salesforce_fco_allowed_assignee_titles.split(",")
+        if title.strip()
+    ]
+    if len(titles) <= 1:
+        return titles[0] if titles else "un titulo permitido"
+
+    return f"{', '.join(titles[:-1])} o {titles[-1]}"
+
+
+def _activity_label(activity: dict) -> str:
+    pieces = [
+        activity.get("TaskTypeValue") or activity.get("Type") or "Task",
+        activity.get("Status"),
+        activity.get("ActivityDate") or activity.get("LastModifiedDate"),
+    ]
+    return " / ".join(str(piece) for piece in pieces if piece)
+
+
+def _format_rejection_message(results: List[SalesforceRequestResult]) -> str:
+    rejected = [result for result in results if result.action != "processed"]
+    if not rejected:
+        return "No pude procesar la solicitud."
+
+    if len(rejected) == 1:
+        reason = _format_reason_for_thread(rejected[0].reason)
+        label = "estas validaciones" if "\n- " in reason else "esta validacion"
+        return (
+            f"No aprobe la reasignacion porque fallo {label}:\n"
+            f"{reason}"
+        )
+
+    lines = ["No aprobe algunos registros por estas validaciones:"]
+    for result in rejected:
+        lines.append(f"*{result.record_name}*")
+        lines.append(_format_reason_for_thread(result.reason))
+    return "\n".join(lines)
+
+
+def _format_reason_for_thread(reason: str) -> str:
+    reason = reason.removeprefix("Rechazado: ").strip()
+    if reason.lstrip().startswith("- "):
+        return reason
+    return f"- {reason}"

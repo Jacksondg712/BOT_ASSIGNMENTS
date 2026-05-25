@@ -1,0 +1,621 @@
+import asyncio
+import logging
+import re
+import unicodedata
+from typing import List, Optional
+
+try:
+    from ..config import settings
+    from ..models.schemas import ReassignmentResult
+    from ..utils.url_parser import build_apollo_url, extract_apollo_records
+    from .apollo_client import ApolloClient
+    from .slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
+except ImportError:
+    from config import settings
+    from models.schemas import ReassignmentResult
+    from services.apollo_client import ApolloClient
+    from services.slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
+    from utils.url_parser import build_apollo_url, extract_apollo_records
+
+logger = logging.getLogger(__name__)
+
+apollo = ApolloClient()
+slack_svc = SlackService()
+
+_MAX_CONCURRENT = 5
+_TRIGGER_TEXT = "Tipo de Solicitud: Reasignacion de contacto Apollo"
+_SLACK_MAILTO_RE = re.compile(r"<mailto:([^|>]+)(?:\|[^>]+)?>")
+_OWNER_EMAIL_RE = re.compile(
+    r"\bOWNER[\s_-]*EMAIL\b\s*(?:[:=]\s*|-\s*|\s+)"
+    r"(?P<email><mailto:[^>]+>|mailto:[^\s,;>]+|[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})",
+    re.IGNORECASE,
+)
+_OWNER_NAME_RE = re.compile(
+    r"^\s*(?:[>*_-]\s*)*OWNER[\s_-]*NAME\b\s*(?:[:=]\s*|-\s*|\s+)(?P<name>[^\r\n]+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_OBSERVATIONS_LINE_RE = re.compile(
+    r"\*?Observaci[oó]n(?:es)?(?:\s+Generales)?\*?\s*:\s*(?P<value>[^\r\n]*)",
+    re.IGNORECASE,
+)
+_FIELD_LINE_RE = re.compile(r"^\s*(?P<label>[^:\r\n]{1,100})\s*:\s*(?P<value>[^\r\n]*)$")
+_OWNER_NAME_EMPTY_VALUES = {
+    "",
+    "n/a",
+    "na",
+    "no aplica",
+    "ninguno",
+    "none",
+    "sin comentarios",
+    "sin observaciones",
+    "sin observacion",
+    "sin owner",
+    "sin propietario",
+}
+
+
+def _normalize(text: str) -> str:
+    text = str(text or "")
+    normalized = unicodedata.normalize("NFKD", text)
+    without_accents = "".join(char for char in normalized if not unicodedata.combining(char))
+    text = without_accents
+    replacements = str.maketrans(
+        {
+            "á": "a",
+            "é": "e",
+            "í": "i",
+            "ó": "o",
+            "ú": "u",
+            "Á": "A",
+            "É": "E",
+            "Í": "I",
+            "Ó": "O",
+            "Ú": "U",
+        }
+    )
+    return text.translate(replacements).lower()
+
+
+def is_apollo_reassignment_request(text: str) -> bool:
+    return _normalize(_TRIGGER_TEXT) in _normalize(text)
+
+
+def extract_owner_email_override(text: str) -> Optional[str]:
+    match = _OWNER_EMAIL_RE.search(text or "")
+    if not match:
+        return None
+    return _normalize_email(match.group("email"))
+
+
+def extract_owner_name_override(text: str) -> Optional[str]:
+    match = _OWNER_NAME_RE.search(text or "")
+    if match:
+        return _normalize_owner_name(match.group("name"))
+
+    return _extract_owner_name_from_observations(text)
+
+
+def build_apollo_reassignment_config(text: str) -> dict:
+    return {
+        "mode": "records_by_requester_email",
+        "owner_name_override": None,
+        "owner_email_override": None,
+        "owner_override_required": False,
+        "allowed_record_types": ("contact", "account"),
+    }
+
+
+def get_request_config(channel_id: Optional[str], text: str) -> Optional[dict]:
+    if not channel_id:
+        return None
+
+    if channel_id == settings.slack_apollo_request_channel_id and is_apollo_reassignment_request(text):
+        return build_apollo_reassignment_config(text)
+
+    if settings.slack_test_channel_id and channel_id == settings.slack_test_channel_id:
+        if extract_apollo_records(text):
+            return build_apollo_reassignment_config(text)
+
+    return None
+
+
+def apollo_name_from_email(email: str) -> str:
+    username = email.split("@")[0]
+    return username.replace(".", " ")
+
+
+def _normalize_email(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    cleaned = value.strip().strip(".,;")
+    match = _SLACK_MAILTO_RE.fullmatch(cleaned)
+    if match:
+        return match.group(1).strip().strip(".,;")
+    if cleaned.startswith("mailto:"):
+        return cleaned[7:].strip().strip(".,;")
+    return cleaned.strip("<>").strip(".,;")
+
+
+def _normalize_owner_name(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+
+    cleaned = re.split(r"\bOWNER[\s_-]*EMAIL\b", value, maxsplit=1, flags=re.IGNORECASE)[0]
+    cleaned = re.sub(r"<https?://[^>]+>", "", cleaned)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = cleaned.strip().strip("*_`.,;:-")
+    return " ".join(cleaned.split()) or None
+
+
+def _extract_owner_name_from_observations(text: str) -> Optional[str]:
+    lines = (text or "").splitlines()
+
+    for index, line in enumerate(lines):
+        observation_match = _OBSERVATIONS_LINE_RE.search(line)
+        if observation_match:
+            candidate = _normalize_owner_name(observation_match.group("value"))
+            if _is_valid_observation_owner_name(candidate):
+                return candidate
+
+            candidate = _extract_owner_name_from_following_lines(lines, index)
+            if candidate:
+                return candidate
+            continue
+
+        match = _FIELD_LINE_RE.match(line)
+        if not match:
+            continue
+
+        label = _normalize(match.group("label"))
+        if "observaciones" not in label:
+            continue
+
+        candidate = _normalize_owner_name(match.group("value"))
+        if _is_valid_observation_owner_name(candidate):
+            return candidate
+
+        candidate = _extract_owner_name_from_following_lines(lines, index)
+        if candidate:
+            return candidate
+
+    return None
+
+
+def _extract_owner_name_from_following_lines(lines: list[str], index: int) -> Optional[str]:
+    for next_line in lines[index + 1 :]:
+        next_line = next_line.strip()
+        if not next_line:
+            continue
+        next_match = _FIELD_LINE_RE.match(next_line)
+        if next_match and _looks_like_form_label(next_match.group("label")):
+            break
+        candidate = _normalize_owner_name(next_line)
+        if _is_valid_observation_owner_name(candidate):
+            return candidate
+        break
+
+    return None
+
+
+def _looks_like_form_label(value: str) -> bool:
+    normalized = _normalize(value)
+    return any(
+        label in normalized
+        for label in (
+            "urgencia",
+            "area",
+            "tipo de solicitud",
+            "link",
+            "observaciones",
+            "owner name",
+            "owner_name",
+            "owner email",
+            "owner_email",
+        )
+    )
+
+
+def _is_valid_observation_owner_name(value: Optional[str]) -> bool:
+    if not value:
+        return False
+
+    normalized = _normalize(value).strip()
+    if normalized in _OWNER_NAME_EMPTY_VALUES:
+        return False
+    if "@" in value or "http://" in value.lower() or "https://" in value.lower():
+        return False
+    if _looks_like_form_label(value):
+        return False
+
+    return True
+
+
+async def handle_request(
+    text: str,
+    requester_slack_id: Optional[str],
+    channel_id: str,
+    message_ts: str,
+    owner_name_override: Optional[str] = None,
+    owner_email_override: Optional[str] = None,
+    owner_override_required: bool = False,
+    allowed_record_types: tuple[str, ...] = ("contact",),
+    mode: str = "contacts_by_requester",
+) -> None:
+    await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
+
+    all_records = extract_apollo_records(text)
+    selected_records = [
+        (record_type, record_id)
+        for record_type, record_id in all_records
+        if record_type in allowed_record_types
+    ]
+    ignored_count = len(all_records) - len(selected_records)
+    record_label = _record_label(allowed_record_types)
+
+    if not selected_records:
+        reason = f"No se encontraron links de {record_label} de Apollo en la solicitud."
+        await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
+        await slack_svc.post_message(
+            channel_id,
+            f"❌ {reason}",
+            thread_ts=message_ts,
+        )
+        await _forward_to_manual_review(
+            reason=reason,
+            text=text,
+            channel_id=channel_id,
+            message_ts=message_ts,
+            requester_slack_id=requester_slack_id,
+        )
+        return
+
+    if owner_name_override or owner_email_override or owner_override_required:
+        new_owner = None
+        normalized_owner_email = _normalize_email(owner_email_override)
+        if owner_override_required and not owner_name_override and not normalized_owner_email:
+            await _fail(
+                channel_id,
+                message_ts,
+                (
+                    "No se encontro owner en la solicitud. "
+                    "Escribe el nombre del owner en *Observaciones* o envia `OWNER_NAME` / `OWNER_EMAIL`."
+                ),
+                text=text,
+                requester_slack_id=requester_slack_id,
+            )
+            return
+        if owner_name_override:
+            new_owner = await apollo.get_user_by_name(owner_name_override)
+        if not new_owner and normalized_owner_email:
+            new_owner = await apollo.get_user_by_email(normalized_owner_email)
+        if not new_owner and owner_override_required:
+            await _fail(
+                channel_id,
+                message_ts,
+                (
+                    "No se encontro en Apollo el owner indicado en la solicitud. "
+                    f"OWNER_NAME probado: *{owner_name_override or 'N/A'}*. "
+                    f"OWNER_EMAIL probado: `{normalized_owner_email or 'N/A'}`."
+                ),
+                text=text,
+                requester_slack_id=requester_slack_id,
+            )
+            return
+        if not new_owner:
+            await _fail(
+                channel_id,
+                message_ts,
+                (
+                    "No se encontro en Apollo el owner configurado para la solicitud. "
+                    f"Email probado: `{normalized_owner_email}`. "
+                    f"Nombre probado: *{owner_name_override or 'N/A'}*."
+                ),
+                text=text,
+                requester_slack_id=requester_slack_id,
+            )
+            return
+        new_owner_name = new_owner.get("name") or owner_name_override
+    else:
+        if not requester_slack_id:
+            await _fail(
+                channel_id,
+                message_ts,
+                "No se pudo identificar al solicitante en Slack para resolver el owner en Apollo.",
+                text=text,
+                requester_slack_id=requester_slack_id,
+            )
+            return
+
+        requester_email = await slack_svc.get_user_email(requester_slack_id)
+        if not requester_email:
+            await _fail(
+                channel_id,
+                message_ts,
+                "No se pudo obtener el email del usuario de Slack. Verifica que el bot tenga el scope `users:read.email`.",
+                text=text,
+                requester_slack_id=requester_slack_id,
+            )
+            return
+
+        requester_email = _normalize_email(requester_email)
+        if not requester_email:
+            await _fail(
+                channel_id,
+                message_ts,
+                "No se pudo normalizar el email del solicitante obtenido desde Slack.",
+                text=text,
+                requester_slack_id=requester_slack_id,
+            )
+            return
+
+        new_owner = await apollo.get_user_by_email(requester_email)
+
+        if not new_owner:
+            await _fail(
+                channel_id,
+                message_ts,
+                f"No se encontro un usuario en Apollo con el email de Slack `{requester_email}`.",
+                text=text,
+                requester_slack_id=requester_slack_id,
+            )
+            return
+        new_owner_name = new_owner.get("name") or requester_email
+
+    new_owner_id: str = new_owner["id"]
+
+    semaphore = asyncio.Semaphore(_MAX_CONCURRENT)
+
+    async def bounded_eval(record_type: str, record_id: str) -> ReassignmentResult:
+        async with semaphore:
+            return await _evaluate_and_reassign(record_type, record_id, new_owner_id, new_owner_name)
+
+    tasks = [bounded_eval(record_type, record_id) for record_type, record_id in selected_records]
+    results: List[ReassignmentResult] = await asyncio.gather(*tasks)
+
+    has_success = any(result.action == "reassigned" for result in results)
+    has_non_success = any(result.action in ("error", "skipped") for result in results)
+
+    if has_non_success:
+        error_lines = []
+
+        for result in results:
+            if result.action == "error":
+                error_lines.append(
+                    f"❌ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
+                )
+            elif result.action == "skipped":
+                error_lines.append(
+                    f"⏭️ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
+                )
+
+        success_count = sum(1 for result in results if result.action == "reassigned")
+        summary_ok = (
+            f"✔️ {success_count} {record_label}(s) reasignado(s) correctamente.\n" if has_success else ""
+        )
+        thread_msg = (
+            f"{summary_ok}"
+            f"Los siguientes {record_label}(s) no pudieron ser asignados a *{new_owner_name}*:\n\n"
+            + "\n\n".join(error_lines)
+        )
+        if ignored_count:
+            thread_msg += (
+                f"\n\n_Nota: {ignored_count} link(s) de Apollo fueron ignorados porque este flujo "
+                f"solo procesa {record_label}(s)._"
+            )
+
+        await slack_svc.post_message(channel_id, thread_msg, thread_ts=message_ts)
+        await _forward_to_manual_review(
+            reason="Apollo rechazo uno o mas registros de la solicitud.",
+            text=text,
+            channel_id=channel_id,
+            message_ts=message_ts,
+            requester_slack_id=requester_slack_id,
+            details=thread_msg,
+        )
+
+        if has_success:
+            await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS)
+        else:
+            await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
+        return
+
+    await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS)
+    if ignored_count:
+        await slack_svc.post_message(
+            channel_id,
+            f"✔️ Todos los {record_label}(s) fueron asignados a *{new_owner_name}*.\n"
+            f"_Nota: {ignored_count} link(s) de Apollo fueron ignorados por no ser {record_label}(s)._",
+            thread_ts=message_ts,
+        )
+
+    logger.info(
+        "Solicitud procesada: mode=%s channel=%s owner=%s total=%s",
+        mode,
+        channel_id,
+        new_owner_name,
+        len(results),
+    )
+
+
+def _record_label(allowed_record_types: tuple[str, ...]) -> str:
+    if allowed_record_types == ("contact", "account"):
+        return "registro"
+    if allowed_record_types == ("account",):
+        return "cuenta"
+    return "contacto"
+
+
+async def _fail(
+    channel_id: str,
+    message_ts: str,
+    reason: str,
+    text: str = "",
+    requester_slack_id: Optional[str] = None,
+) -> None:
+    await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
+    await slack_svc.post_message(channel_id, f"❌ {reason}", thread_ts=message_ts)
+    await _forward_to_manual_review(
+        reason=reason,
+        text=text,
+        channel_id=channel_id,
+        message_ts=message_ts,
+        requester_slack_id=requester_slack_id,
+    )
+
+
+async def _forward_to_manual_review(
+    *,
+    reason: str,
+    text: str,
+    channel_id: str,
+    message_ts: str,
+    requester_slack_id: Optional[str] = None,
+    details: Optional[str] = None,
+) -> None:
+    manual_forwarded = await slack_svc.forward_to_manual_review(
+        source="BOT_SLACK_APOLLO",
+        reason=reason,
+        original_text=text,
+        original_channel=channel_id,
+        message_ts=message_ts,
+        requester_slack_id=requester_slack_id,
+        details=details,
+    )
+    if not manual_forwarded:
+        await slack_svc.post_message(
+            channel_id,
+            (
+                "⚠️ No pude reenviar esta solicitud al canal manual "
+                f"`{settings.slack_manual_review_channel_id}`. Revisa que el bot este "
+                "agregado al canal y tenga `chat:write`."
+            ),
+            thread_ts=message_ts,
+        )
+
+
+async def _evaluate_and_reassign(
+    record_type: str,
+    record_id: str,
+    new_owner_id: str,
+    new_owner_name: str,
+) -> ReassignmentResult:
+    url = build_apollo_url(record_type, record_id)
+    record = await apollo.get_record(record_type, record_id)
+
+    if not record:
+        return ReassignmentResult(
+            record_id=record_id,
+            record_type=record_type,
+            record_name="Desconocido",
+            url=url,
+            action="error",
+            reason="No se pudo obtener el registro desde Apollo. Verifica que el link sea valido.",
+        )
+
+    record_name: str = record.get("name") or record_id
+    owner_id, owner_name, owner_email = apollo.extract_owner_info(record)
+    if owner_id and (not owner_name or not owner_email):
+        owner_user = await apollo.get_user_by_id(owner_id)
+        if owner_user:
+            owner_name = owner_name or owner_user.get("name")
+            owner_email = owner_email or owner_user.get("email")
+    logger.info(
+        "Owner actual resuelto para %s/%s: id=%s name=%s email=%s",
+        record_type,
+        record_id,
+        owner_id,
+        owner_name,
+        owner_email,
+    )
+    last_activity: Optional[str] = record.get("last_activity_date")
+
+    if apollo.is_do_not_contact(record):
+        return ReassignmentResult(
+            record_id=record_id,
+            record_type=record_type,
+            record_name=record_name,
+            url=url,
+            action="skipped",
+            reason=(
+                "El registro esta marcado como *Don't Contact* o restringido para contacto. "
+                "No es posible reasignarlo."
+            ),
+            previous_owner=owner_name,
+        )
+
+    if apollo.has_active_opportunity_really_status(record):
+        return ReassignmentResult(
+            record_id=record_id,
+            record_type=record_type,
+            record_name=record_name,
+            url=url,
+            action="skipped",
+            reason=(
+                "El registro tiene el status *Active Opportunity Really*. "
+                "No es posible reasignarlo."
+            ),
+            previous_owner=owner_name,
+        )
+
+    if apollo.has_recent_ownership_assignment(record):
+        return ReassignmentResult(
+            record_id=record_id,
+            record_type=record_type,
+            record_name=record_name,
+            url=url,
+            action="skipped",
+            reason=(
+                f"El registro fue asignado hace menos de {settings.inactivity_threshold_days} dias "
+                "segun el campo *Last Ownership Assignment Date*. No es posible reasignarlo."
+            ),
+            previous_owner=owner_name,
+        )
+
+    if owner_id == new_owner_id:
+        return ReassignmentResult(
+            record_id=record_id,
+            record_type=record_type,
+            record_name=record_name,
+            url=url,
+            action="skipped",
+            reason=f"*{new_owner_name}* ya es el owner de este registro.",
+            previous_owner=owner_name,
+        )
+
+    activities = await apollo.get_activities(record_type, record_id)
+
+    if owner_id and apollo.owner_has_activity(activities, owner_id, owner_name, owner_email):
+        return ReassignmentResult(
+            record_id=record_id,
+            record_type=record_type,
+            record_name=record_name,
+            url=url,
+            action="skipped",
+            reason=(
+                f"El owner actual (*{owner_name or owner_id}*) tiene actividad registrada "
+                f"dentro de los ultimos {settings.inactivity_threshold_days} dias. No es posible reasignarlo."
+            ),
+            previous_owner=owner_name,
+        )
+
+    success = await apollo.update_owner(record_type, record_id, new_owner_id)
+    return ReassignmentResult(
+        record_id=record_id,
+        record_type=record_type,
+        record_name=record_name,
+        url=url,
+        action="reassigned" if success else "error",
+        reason=(
+            (
+                f"El owner actual (*{owner_name or owner_id}*) no tiene actividad "
+                f"registrada en los ultimos {settings.inactivity_threshold_days} dias."
+                if apollo.is_inactive(last_activity)
+                else f"El owner actual (*{owner_name or owner_id}*) no tiene actividad "
+                f"reciente en los ultimos {settings.inactivity_threshold_days} dias."
+            )
+            if success
+            else "Error al actualizar el owner en Apollo (API)."
+        ),
+        previous_owner=owner_name,
+        new_owner=new_owner_name if success else None,
+    )
