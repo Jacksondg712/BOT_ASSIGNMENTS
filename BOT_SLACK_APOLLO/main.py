@@ -4,6 +4,7 @@ import re
 from typing import Any
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 from slack_sdk.signature import SignatureVerifier
 
 try:
@@ -82,6 +83,7 @@ def _iter_slack_text(value: Any):
             yield from _iter_slack_text(item)
 
 
+@app.post("/events")
 @app.post("/slack/events")
 async def slack_events(request: Request, background_tasks: BackgroundTasks):
     body_bytes = await request.body()
@@ -94,7 +96,7 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
     body = json.loads(body_str)
 
     if body.get("type") == "url_verification":
-        return {"challenge": body["challenge"]}
+        return PlainTextResponse(body["challenge"])
 
     event = body.get("event", {})
     event_type = event.get("type")

@@ -5,6 +5,7 @@ import unicodedata
 from typing import Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 from slack_sdk.errors import SlackApiError
 from slack_sdk.signature import SignatureVerifier
 from slack_sdk.web.async_client import AsyncWebClient
@@ -52,6 +53,7 @@ async def health():
     }
 
 
+@app.post("/events")
 @app.post("/slack/events")
 async def slack_events(request: Request, background_tasks: BackgroundTasks):
     body_bytes = await request.body()
@@ -64,7 +66,7 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
     body = json.loads(body_str)
 
     if body.get("type") == "url_verification":
-        return {"challenge": body["challenge"]}
+        return PlainTextResponse(body["challenge"])
 
     event = body.get("event", {})
     event_type = event.get("type")
