@@ -1,6 +1,27 @@
+import json
 from pathlib import Path
 
 from pydantic_settings import BaseSettings
+
+ROOT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+ROOT_SETTINGS_FILE = Path(__file__).resolve().parents[1] / "settings.json"
+
+
+def _load_json_settings() -> dict[str, object]:
+    if not ROOT_SETTINGS_FILE.exists():
+        return {}
+
+    with ROOT_SETTINGS_FILE.open(encoding="utf-8") as file:
+        payload = json.load(file)
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"{ROOT_SETTINGS_FILE} debe contener un objeto JSON.")
+
+    return {
+        key.lower(): value
+        for key, value in payload.items()
+        if value not in ("", None)
+    }
 
 
 class Settings(BaseSettings):
@@ -30,8 +51,9 @@ class Settings(BaseSettings):
     sales_test_owner_name: str = ""
 
     class Config:
-        env_file = Path(__file__).with_name(".env")
+        env_file = ROOT_ENV_FILE
+        env_ignore_empty = True
         extra = "ignore"
 
 
-settings = Settings()
+settings = Settings(**_load_json_settings())

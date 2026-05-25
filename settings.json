@@ -1,0 +1,16 @@
+{
+  "SLACK_SALESFORCE_REQUEST_CHANNEL_ID": "",
+  "SLACK_APOLLO_REQUEST_CHANNEL_ID": "",
+  "SLACK_TEST_CHANNEL_ID": "",
+  "SLACK_MANUAL_REVIEW_CHANNEL_ID": "",
+  "SALESFORCE_BASE_URL": "https://openeducation.lightning.force.com",
+  "SALESFORCE_API_VERSION": "v61.0",
+  "SALESFORCE_ACTIVITY_WINDOW_DAYS": 30,
+  "SALESFORCE_FCO_ALLOWED_ASSIGNEE_TITLES": "Business Development Executive,Partnership Sales Executive,Jr. Business Development Manager, Sr. Business Development Executive, Sr. Partnership Sales Executive,Jr. Partnership Leader",
+  "SALES_TEST_OWNER_EMAIL": "",
+  "SALES_TEST_OWNER_NAME": "",
+  "APOLLO_BASE_URL": "https://api.apollo.io/api/v1",
+  "APOLLO_TEST_OWNER_NAME": "",
+  "APOLLO_TEST_OWNER_EMAIL": "",
+  "INACTIVITY_THRESHOLD_DAYS": null
+}
