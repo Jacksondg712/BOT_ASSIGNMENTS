@@ -19,10 +19,12 @@ _cfg = _load("apollo")
 class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     #  SECRETOS — deben estar en variables de entorno (Vercel / .env)     #
+    #  Default "" permite que el módulo importe aunque falten vars        #
+    #  (necesario para que Slack pueda verificar la URL del endpoint).    #
     # ------------------------------------------------------------------ #
-    slack_bot_token: str
-    slack_signing_secret: str
-    apollo_api_key: str
+    slack_bot_token: str = ""
+    slack_signing_secret: str = ""
+    apollo_api_key: str = ""
 
     # ------------------------------------------------------------------ #
     #  CONFIGURACIÓN — valores desde app_config.json (sin env necesario)  #

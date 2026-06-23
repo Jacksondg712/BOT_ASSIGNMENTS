@@ -56,14 +56,16 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
     body_bytes = await request.body()
     body_str = body_bytes.decode("utf-8")
 
-    if not _verifier.is_valid_request(body_str, dict(request.headers)):
-        logger.warning("Solicitud con firma invalida rechazada.")
-        raise HTTPException(status_code=403, detail="Invalid Slack signature")
-
     body = json.loads(body_str)
 
+    # El challenge de Slack se responde ANTES de validar la firma para que
+    # la URL pueda registrarse aunque las env vars aún no estén configuradas.
     if body.get("type") == "url_verification":
         return PlainTextResponse(body["challenge"])
+
+    if not _get_verifier().is_valid_request(body_str, dict(request.headers)):
+        logger.warning("Solicitud con firma invalida rechazada.")
+        raise HTTPException(status_code=403, detail="Invalid Slack signature")
 
     event = body.get("event", {})
     event_type = event.get("type")
@@ -138,7 +140,7 @@ def _get_slack_signing_secret() -> str:
 
     if not secrets:
         raise RuntimeError(
-            "Configura SLACK_SIGNING_SECRET en BOT_SLACK_SALESFORCE/.env o BOT_SLACK_APOLLO/.env."
+            "Configura SLACK_SIGNING_SECRET como variable de entorno (SLACK_SIGNING_SECRET)."
         )
 
     if len(set(secrets)) > 1:
@@ -148,6 +150,16 @@ def _get_slack_signing_secret() -> str:
         )
 
     return salesforce_secret or apollo_secret
+
+
+_verifier_instance: Optional[SignatureVerifier] = None
+
+
+def _get_verifier() -> SignatureVerifier:
+    global _verifier_instance
+    if _verifier_instance is None:
+        _verifier_instance = SignatureVerifier(_get_slack_signing_secret())
+    return _verifier_instance
 
 
 def _detect_request_route(text: str) -> Optional[str]:
@@ -211,4 +223,3 @@ def _normalized_for_match(value: object) -> str:
     return re.sub(r"[^a-z0-9]+", " ", without_accents.lower()).strip()
 
 
-_verifier = SignatureVerifier(_get_slack_signing_secret())
