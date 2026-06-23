@@ -69,35 +69,53 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
 
     event = body.get("event", {})
     event_type = event.get("type")
-    text = _event_text(event)
+    event_subtype = event.get("subtype")
     event_channel = event.get("channel")
-    event_user = event.get("user")
     event_ts = event.get("ts")
     event_thread_ts = event.get("thread_ts")
-    event_subtype = event.get("subtype")
+
+    # Para message_changed (mensaje editado), Slack anida el contenido nuevo en event.message.
+    # Extraemos ese objeto para poder leer text/blocks correctamente.
+    inner = event.get("message", event) if event_subtype == "message_changed" else event
+    event_user = inner.get("user") or event.get("user")
+    text = _event_text(inner)
     requester_slack_id = _extract_requester_slack_id(text) or event_user
     route = _detect_request_route(text)
 
     logger.info(
-        "Slack event recibido: type=%s channel=%s user=%s subtype=%s route=%s text=%r",
+        "Slack event recibido: type=%s subtype=%s channel=%s user=%s route=%s text=%r",
         event_type,
+        event_subtype,
         event_channel,
         event_user,
-        event_subtype,
         route,
-        text[:300],
+        text[:600],
     )
 
-    is_supported_message = event_type == "message" and event_subtype in (None, "bot_message")
+    # Mensajes que nunca queremos procesar aunque tengan keywords
+    _SKIP_SUBTYPES = {"message_deleted"}
+    if event_subtype in _SKIP_SUBTYPES:
+        return {"ok": True}
+
     is_thread_reply = bool(event_thread_ts) and event_thread_ts != event_ts
+
+    # Si se detectó ruta (el texto contiene la keyword), aceptamos cualquier subtype
+    # de mensaje para soportar Slack Workflows que usan subtypes no estándar.
+    # Sin ruta detectada, solo aceptamos subtypes conocidos para evitar loops.
+    _STANDARD_SUBTYPES = {None, "bot_message"}
+    if route:
+        is_supported_message = event_type == "message"
+    else:
+        is_supported_message = event_type == "message" and event_subtype in _STANDARD_SUBTYPES
 
     if not is_supported_message or is_thread_reply:
         logger.info(
-            "Evento ignorado: is_supported_message=%s is_thread_reply=%s route=%s subtype=%s",
+            "Evento ignorado: type=%s subtype=%s route=%s is_supported=%s is_thread_reply=%s",
+            event_type,
+            event_subtype,
+            route,
             is_supported_message,
             is_thread_reply,
-            route,
-            event_subtype,
         )
         return {"ok": True}
 
