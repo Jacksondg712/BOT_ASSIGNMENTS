@@ -1,4 +1,4 @@
-import logging
+﻿import logging
 import re
 import unicodedata
 from typing import List, Optional
@@ -6,12 +6,14 @@ from typing import List, Optional
 try:
     from ..config import settings
     from ..models.schemas import SalesforceRequestResult
+    from ..slack_formatter import format_results_blocks
     from ..utils.url_parser import extract_salesforce_records
     from .salesforce_client import SalesforceApiError, SalesforceAuthError, SalesforceClient
     from .slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
 except ImportError:
     from config import settings
     from models.schemas import SalesforceRequestResult
+    from slack_formatter import format_results_blocks
     from services.salesforce_client import SalesforceApiError, SalesforceAuthError, SalesforceClient
     from services.slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
     from utils.url_parser import extract_salesforce_records
@@ -190,31 +192,13 @@ async def handle_request(
     is_successful = bool(results) and all(result.action == "processed" for result in results)
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS if is_successful else EMOJI_ERROR)
     if not is_successful:
-        rejection_message = _format_rejection_message(results)
-        await slack_svc.post_message(
+        blocks = format_results_blocks(results, team or "Salesforce")
+        await slack_svc.post_blocks(
             channel_id,
-            rejection_message,
+            blocks,
+            text="Resultados Salesforce",
             thread_ts=message_ts,
         )
-        manual_forwarded = await slack_svc.forward_to_manual_review(
-            source="BOT_SLACK_SALESFORCE",
-            reason="Salesforce rechazo la solicitud o requiere procesamiento manual.",
-            original_text=text,
-            original_channel=channel_id,
-            message_ts=message_ts,
-            requester_slack_id=requester_slack_id,
-            details=rejection_message,
-        )
-        if not manual_forwarded:
-            await slack_svc.post_message(
-                channel_id,
-                (
-                    "⚠️ No pude reenviar esta solicitud al canal manual "
-                    f"`{settings.slack_manual_review_channel_id}`. Revisa que el bot este "
-                    "agregado al canal y tenga `chat:write`."
-                ),
-                thread_ts=message_ts,
-            )
 
 
 async def _handle_sdr_record(
@@ -1027,28 +1011,3 @@ def _activity_label(activity: dict) -> str:
     return " / ".join(str(piece) for piece in pieces if piece)
 
 
-def _format_rejection_message(results: List[SalesforceRequestResult]) -> str:
-    rejected = [result for result in results if result.action != "processed"]
-    if not rejected:
-        return "No pude procesar la solicitud."
-
-    if len(rejected) == 1:
-        reason = _format_reason_for_thread(rejected[0].reason)
-        label = "estas validaciones" if "\n- " in reason else "esta validacion"
-        return (
-            f"No aprobe la reasignacion porque fallo {label}:\n"
-            f"{reason}"
-        )
-
-    lines = ["No aprobe algunos registros por estas validaciones:"]
-    for result in rejected:
-        lines.append(f"*{result.record_name}*")
-        lines.append(_format_reason_for_thread(result.reason))
-    return "\n".join(lines)
-
-
-def _format_reason_for_thread(reason: str) -> str:
-    reason = reason.removeprefix("Rechazado: ").strip()
-    if reason.lstrip().startswith("- "):
-        return reason
-    return f"- {reason}"

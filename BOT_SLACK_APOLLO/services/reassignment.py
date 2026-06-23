@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import logging
 import re
 import unicodedata
@@ -35,7 +35,7 @@ _OWNER_NAME_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _OBSERVATIONS_LINE_RE = re.compile(
-    r"\*?Observaci[oó]n(?:es)?(?:\s+Generales)?\*?\s*:\s*(?P<value>[^\r\n]*)",
+    r"\*?Observaci[oÃ³]n(?:es)?(?:\s+Generales)?\*?\s*:\s*(?P<value>[^\r\n]*)",
     re.IGNORECASE,
 )
 _FIELD_LINE_RE = re.compile(r"^\s*(?P<label>[^:\r\n]{1,100})\s*:\s*(?P<value>[^\r\n]*)$")
@@ -59,21 +59,20 @@ def _normalize(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", text)
     without_accents = "".join(char for char in normalized if not unicodedata.combining(char))
     text = without_accents
-    replacements = str.maketrans(
-        {
-            "á": "a",
-            "é": "e",
-            "í": "i",
-            "ó": "o",
-            "ú": "u",
-            "Á": "A",
-            "É": "E",
-            "Í": "I",
-            "Ó": "O",
-            "Ú": "U",
-        }
-    )
-    return text.translate(replacements).lower()
+    for source, target in (
+        ("Ã¡", "a"),
+        ("Ã©", "e"),
+        ("Ã­", "i"),
+        ("Ã³", "o"),
+        ("Ãº", "u"),
+        ("Ã", "A"),
+        ("Ã‰", "E"),
+        ("Ã", "I"),
+        ("Ã“", "O"),
+        ("Ãš", "U"),
+    ):
+        text = text.replace(source, target)
+    return text.lower()
 
 
 def is_apollo_reassignment_request(text: str) -> bool:
@@ -257,15 +256,8 @@ async def handle_request(
         await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
         await slack_svc.post_message(
             channel_id,
-            f"❌ {reason}",
+            f"âŒ {reason}",
             thread_ts=message_ts,
-        )
-        await _forward_to_manual_review(
-            reason=reason,
-            text=text,
-            channel_id=channel_id,
-            message_ts=message_ts,
-            requester_slack_id=requester_slack_id,
         )
         return
 
@@ -280,8 +272,6 @@ async def handle_request(
                     "No se encontro owner en la solicitud. "
                     "Escribe el nombre del owner en *Observaciones* o envia `OWNER_NAME` / `OWNER_EMAIL`."
                 ),
-                text=text,
-                requester_slack_id=requester_slack_id,
             )
             return
         if owner_name_override:
@@ -297,8 +287,6 @@ async def handle_request(
                     f"OWNER_NAME probado: *{owner_name_override or 'N/A'}*. "
                     f"OWNER_EMAIL probado: `{normalized_owner_email or 'N/A'}`."
                 ),
-                text=text,
-                requester_slack_id=requester_slack_id,
             )
             return
         if not new_owner:
@@ -310,8 +298,6 @@ async def handle_request(
                     f"Email probado: `{normalized_owner_email}`. "
                     f"Nombre probado: *{owner_name_override or 'N/A'}*."
                 ),
-                text=text,
-                requester_slack_id=requester_slack_id,
             )
             return
         new_owner_name = new_owner.get("name") or owner_name_override
@@ -321,8 +307,6 @@ async def handle_request(
                 channel_id,
                 message_ts,
                 "No se pudo identificar al solicitante en Slack para resolver el owner en Apollo.",
-                text=text,
-                requester_slack_id=requester_slack_id,
             )
             return
 
@@ -332,8 +316,6 @@ async def handle_request(
                 channel_id,
                 message_ts,
                 "No se pudo obtener el email del usuario de Slack. Verifica que el bot tenga el scope `users:read.email`.",
-                text=text,
-                requester_slack_id=requester_slack_id,
             )
             return
 
@@ -343,8 +325,6 @@ async def handle_request(
                 channel_id,
                 message_ts,
                 "No se pudo normalizar el email del solicitante obtenido desde Slack.",
-                text=text,
-                requester_slack_id=requester_slack_id,
             )
             return
 
@@ -355,8 +335,6 @@ async def handle_request(
                 channel_id,
                 message_ts,
                 f"No se encontro un usuario en Apollo con el email de Slack `{requester_email}`.",
-                text=text,
-                requester_slack_id=requester_slack_id,
             )
             return
         new_owner_name = new_owner.get("name") or requester_email
@@ -381,16 +359,16 @@ async def handle_request(
         for result in results:
             if result.action == "error":
                 error_lines.append(
-                    f"❌ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
+                    f"âŒ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
                 )
             elif result.action == "skipped":
                 error_lines.append(
-                    f"⏭️ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
+                    f"â­ï¸ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
                 )
 
         success_count = sum(1 for result in results if result.action == "reassigned")
         summary_ok = (
-            f"✔️ {success_count} {record_label}(s) reasignado(s) correctamente.\n" if has_success else ""
+            f"âœ”ï¸ {success_count} {record_label}(s) reasignado(s) correctamente.\n" if has_success else ""
         )
         thread_msg = (
             f"{summary_ok}"
@@ -404,15 +382,6 @@ async def handle_request(
             )
 
         await slack_svc.post_message(channel_id, thread_msg, thread_ts=message_ts)
-        await _forward_to_manual_review(
-            reason="Apollo rechazo uno o mas registros de la solicitud.",
-            text=text,
-            channel_id=channel_id,
-            message_ts=message_ts,
-            requester_slack_id=requester_slack_id,
-            details=thread_msg,
-        )
-
         if has_success:
             await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS)
         else:
@@ -423,7 +392,7 @@ async def handle_request(
     if ignored_count:
         await slack_svc.post_message(
             channel_id,
-            f"✔️ Todos los {record_label}(s) fueron asignados a *{new_owner_name}*.\n"
+            f"âœ”ï¸ Todos los {record_label}(s) fueron asignados a *{new_owner_name}*.\n"
             f"_Nota: {ignored_count} link(s) de Apollo fueron ignorados por no ser {record_label}(s)._",
             thread_ts=message_ts,
         )
@@ -449,48 +418,9 @@ async def _fail(
     channel_id: str,
     message_ts: str,
     reason: str,
-    text: str = "",
-    requester_slack_id: Optional[str] = None,
 ) -> None:
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
-    await slack_svc.post_message(channel_id, f"❌ {reason}", thread_ts=message_ts)
-    await _forward_to_manual_review(
-        reason=reason,
-        text=text,
-        channel_id=channel_id,
-        message_ts=message_ts,
-        requester_slack_id=requester_slack_id,
-    )
-
-
-async def _forward_to_manual_review(
-    *,
-    reason: str,
-    text: str,
-    channel_id: str,
-    message_ts: str,
-    requester_slack_id: Optional[str] = None,
-    details: Optional[str] = None,
-) -> None:
-    manual_forwarded = await slack_svc.forward_to_manual_review(
-        source="BOT_SLACK_APOLLO",
-        reason=reason,
-        original_text=text,
-        original_channel=channel_id,
-        message_ts=message_ts,
-        requester_slack_id=requester_slack_id,
-        details=details,
-    )
-    if not manual_forwarded:
-        await slack_svc.post_message(
-            channel_id,
-            (
-                "⚠️ No pude reenviar esta solicitud al canal manual "
-                f"`{settings.slack_manual_review_channel_id}`. Revisa que el bot este "
-                "agregado al canal y tenga `chat:write`."
-            ),
-            thread_ts=message_ts,
-        )
+    await slack_svc.post_message(channel_id, f"âŒ {reason}", thread_ts=message_ts)
 
 
 async def _evaluate_and_reassign(
@@ -527,8 +457,6 @@ async def _evaluate_and_reassign(
         owner_name,
         owner_email,
     )
-    last_activity: Optional[str] = record.get("last_activity_date")
-
     if apollo.is_do_not_contact(record):
         return ReassignmentResult(
             record_id=record_id,
@@ -582,22 +510,6 @@ async def _evaluate_and_reassign(
             previous_owner=owner_name,
         )
 
-    activities = await apollo.get_activities(record_type, record_id)
-
-    if owner_id and apollo.owner_has_activity(activities, owner_id, owner_name, owner_email):
-        return ReassignmentResult(
-            record_id=record_id,
-            record_type=record_type,
-            record_name=record_name,
-            url=url,
-            action="skipped",
-            reason=(
-                f"El owner actual (*{owner_name or owner_id}*) tiene actividad registrada "
-                f"dentro de los ultimos {settings.inactivity_threshold_days} dias. No es posible reasignarlo."
-            ),
-            previous_owner=owner_name,
-        )
-
     success = await apollo.update_owner(record_type, record_id, new_owner_id)
     return ReassignmentResult(
         record_id=record_id,
@@ -606,13 +518,7 @@ async def _evaluate_and_reassign(
         url=url,
         action="reassigned" if success else "error",
         reason=(
-            (
-                f"El owner actual (*{owner_name or owner_id}*) no tiene actividad "
-                f"registrada en los ultimos {settings.inactivity_threshold_days} dias."
-                if apollo.is_inactive(last_activity)
-                else f"El owner actual (*{owner_name or owner_id}*) no tiene actividad "
-                f"reciente en los ultimos {settings.inactivity_threshold_days} dias."
-            )
+            f"Registro reasignado de *{owner_name or owner_id}* a *{new_owner_name}*."
             if success
             else "Error al actualizar el owner en Apollo (API)."
         ),

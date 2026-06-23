@@ -210,9 +210,8 @@ class ApolloClient:
         if not owner_tokens:
             return False
 
-        threshold = datetime.now(timezone.utc) - timedelta(
-            days=settings.inactivity_threshold_days
-        )
+        now = datetime.now(timezone.utc)
+        threshold = now - timedelta(days=settings.inactivity_threshold_days)
         matched_owner_activity_count = 0
         ignored_task_count = 0
 
@@ -235,12 +234,22 @@ class ApolloClient:
                 )
                 continue
 
+            if activity_date > now:
+                logger.info(
+                    "Actividad futura detectada; no cuenta como actividad reciente. owner_tokens=%s activity_date=%s now=%s",
+                    sorted(owner_tokens),
+                    activity_date.isoformat(),
+                    now.isoformat(),
+                )
+                continue
+
             if activity_date >= threshold:
                 logger.info(
-                    "Actividad reciente detectada para owner_tokens=%s activity_date=%s threshold=%s",
+                    "Actividad reciente detectada para owner_tokens=%s activity_date=%s threshold=%s now=%s",
                     sorted(owner_tokens),
                     activity_date.isoformat(),
                     threshold.isoformat(),
+                    now.isoformat(),
                 )
                 return True
 
@@ -395,21 +404,23 @@ class ApolloClient:
         return False
 
     def _extract_activity_datetime(self, activity: dict) -> Optional[datetime]:
-        candidate_fields = (
+        occurrence_fields = (
             "occurred_at",
-            "created_at",
-            "updated_at",
             "logged_at",
             "completed_at",
-            "due_at",
             "activity_date",
             "date",
+            "due_at",
             "user_action.created_at",
-            "user_action.updated_at",
             "emailer_message.created_at",
+            "created_at",
+        )
+        fallback_fields = (
+            "updated_at",
+            "user_action.updated_at",
             "emailer_message.updated_at",
         )
-        for field_name in candidate_fields:
+        for field_name in occurrence_fields + fallback_fields:
             parsed = self._parse_datetime(self._get_nested_value(activity, field_name))
             if parsed is not None:
                 return parsed
@@ -417,53 +428,59 @@ class ApolloClient:
 
     def _extract_activity_owner_tokens(self, activity: Any) -> set[str]:
         id_candidate_paths = {
-            "user_id",
-            "owner_id",
             "created_by_user_id",
             "actor_id",
-            "assignee_id",
-            "user.id",
-            "owner.id",
+            "sender_id",
             "created_by_user.id",
             "actor.id",
-            "assignee.id",
+            "sender.id",
+            "from.id",
             "user_action.user_id",
-            "user_action.owner_id",
             "user_action.created_by_user_id",
             "user_action.actor_id",
-            "user_action.assignee_id",
+            "user_action.sender_id",
+            "emailer_message.created_by_user_id",
+            "emailer_message.actor_id",
+            "emailer_message.sender_id",
+            "emailer_message.from.id",
         }
         text_candidate_paths = {
-            "user.name",
-            "owner.name",
             "created_by_user.name",
             "actor.name",
-            "assignee.name",
-            "user.email",
-            "owner.email",
             "created_by_user.email",
             "actor.email",
-            "assignee.email",
-            "user_name",
-            "owner_name",
+            "sender.name",
+            "sender.email",
+            "from.name",
+            "from.email",
+            "from_name",
+            "from_email",
             "created_by_user_name",
             "actor_name",
-            "assignee_name",
-            "user_email",
-            "owner_email",
+            "sender_name",
             "created_by_user_email",
             "actor_email",
-            "assignee_email",
+            "sender_email",
             "user_action.user.name",
-            "user_action.owner.name",
             "user_action.created_by_user.name",
             "user_action.actor.name",
-            "user_action.assignee.name",
+            "user_action.sender.name",
+            "user_action.from.name",
             "user_action.user.email",
-            "user_action.owner.email",
             "user_action.created_by_user.email",
             "user_action.actor.email",
-            "user_action.assignee.email",
+            "user_action.sender.email",
+            "user_action.from.email",
+            "emailer_message.created_by_user.name",
+            "emailer_message.actor.name",
+            "emailer_message.sender.name",
+            "emailer_message.from.name",
+            "emailer_message.created_by_user.email",
+            "emailer_message.actor.email",
+            "emailer_message.sender.email",
+            "emailer_message.from.email",
+            "emailer_message.from_name",
+            "emailer_message.from_email",
         }
         normalized_id_candidate_paths = {
             self._normalize_text(path) for path in id_candidate_paths

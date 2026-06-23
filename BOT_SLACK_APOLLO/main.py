@@ -4,17 +4,14 @@ import re
 from typing import Any
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import PlainTextResponse
 from slack_sdk.signature import SignatureVerifier
 
 try:
     from .config import settings
     from .services.reassignment import get_request_config, handle_request
-    from .services.slack_service import SlackService
 except ImportError:
     from config import settings
     from services.reassignment import get_request_config, handle_request
-    from services.slack_service import SlackService
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,7 +26,6 @@ app = FastAPI(
 )
 
 _verifier = SignatureVerifier(settings.slack_signing_secret)
-_manual_slack_svc = SlackService()
 
 _REQUESTER_LINE_RE = re.compile(
     r"solicitud\s+enviada\s+por[^\n<]*<@([A-Z0-9]+)>",
@@ -83,7 +79,6 @@ def _iter_slack_text(value: Any):
             yield from _iter_slack_text(item)
 
 
-@app.post("/events")
 @app.post("/slack/events")
 async def slack_events(request: Request, background_tasks: BackgroundTasks):
     body_bytes = await request.body()
@@ -96,7 +91,7 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
     body = json.loads(body_str)
 
     if body.get("type") == "url_verification":
-        return PlainTextResponse(body["challenge"])
+        return {"challenge": body["challenge"]}
 
     event = body.get("event", {})
     event_type = event.get("type")
@@ -148,14 +143,10 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
             mode=request_config["mode"],
         )
     elif is_supported_message and not is_thread_reply and _extract_request_type_label(text):
-        background_tasks.add_task(
-            _forward_unsupported_request_to_manual_review,
-            text=text,
-            channel_id=event_channel,
-            message_ts=event_ts,
-            requester_slack_id=requester_slack_id,
+        logger.info(
+            "Solicitud no Apollo ignorada: request_type=%s",
+            _extract_request_type_label(text),
         )
-        logger.info("Solicitud no Apollo reenviada a revision manual.")
     else:
         logger.info(
             "Evento ignorado: is_supported_message=%s is_thread_reply=%s has_bot_id=%s subtype=%s request_config=%s",
@@ -175,21 +166,3 @@ def _extract_request_type_label(text: str) -> str | None:
         if match:
             return match.group("value").strip() or None
     return None
-
-
-async def _forward_unsupported_request_to_manual_review(
-    *,
-    text: str,
-    channel_id: str | None,
-    message_ts: str | None,
-    requester_slack_id: str | None,
-) -> None:
-    request_type = _extract_request_type_label(text) or "No detectado"
-    await _manual_slack_svc.forward_to_manual_review(
-        source="BOT_SLACK_APOLLO",
-        reason=f"Tipo de solicitud no soportado por Apollo: {request_type}",
-        original_text=text,
-        original_channel=channel_id,
-        message_ts=message_ts,
-        requester_slack_id=requester_slack_id,
-    )

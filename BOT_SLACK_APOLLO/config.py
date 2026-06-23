@@ -1,51 +1,46 @@
-import json
+import os as _os
+import sys as _sys
 from pathlib import Path
 
 from pydantic_settings import BaseSettings
 
-ROOT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
-ROOT_SETTINGS_FILE = Path(__file__).resolve().parents[1] / "settings.json"
+# Carga la sección "apollo" del app_config.json raíz
+try:
+    from shared.app_config import load_section as _load
+except ImportError:
+    _root = str(Path(__file__).parent.parent)
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    from shared.app_config import load_section as _load
 
-
-def _load_json_settings() -> dict[str, object]:
-    if not ROOT_SETTINGS_FILE.exists():
-        return {}
-
-    with ROOT_SETTINGS_FILE.open(encoding="utf-8") as file:
-        payload = json.load(file)
-
-    if not isinstance(payload, dict):
-        raise ValueError(f"{ROOT_SETTINGS_FILE} debe contener un objeto JSON.")
-
-    return {
-        key.lower(): value
-        for key, value in payload.items()
-        if value not in ("", None)
-    }
+_cfg = _load("apollo")
 
 
 class Settings(BaseSettings):
-    # Slack
-    slack_bot_token: str = ""
-    slack_signing_secret: str = ""
-    slack_apollo_request_channel_id: str = "C04A26Q6G2C"
-    slack_test_channel_id: str = ""
-    slack_manual_review_channel_id: str = "C0B4PUF4GTV"
+    # ------------------------------------------------------------------ #
+    #  SECRETOS — deben estar en variables de entorno (Vercel / .env)     #
+    # ------------------------------------------------------------------ #
+    slack_bot_token: str
+    slack_signing_secret: str
+    apollo_api_key: str
 
-    # Apollo
-    apollo_api_key: str = ""
-    apollo_base_url: str = "https://api.apollo.io/api/v1"
-    apollo_account_email: str = ""
-    apollo_test_owner_name: str = ""
-    apollo_test_owner_email: str = ""
+    # ------------------------------------------------------------------ #
+    #  CONFIGURACIÓN — valores desde app_config.json (sin env necesario)  #
+    # ------------------------------------------------------------------ #
+    slack_apollo_request_channel_id: str = _cfg.get("request_channel_id", "C04A26Q6G2C")
+    slack_test_channel_id: str = _cfg.get("test_channel_id", "")
 
-    # Business rules
-    inactivity_threshold_days: int = 30
+    apollo_base_url: str = _cfg.get("base_url", "https://api.apollo.io/api/v1")
+    apollo_account_email: str = _cfg.get("account_email", "")
+
+    inactivity_threshold_days: int = int(_cfg.get("inactivity_threshold_days", 30))
+
+    apollo_test_owner_name: str = _cfg.get("test_owner_name", "")
+    apollo_test_owner_email: str = _cfg.get("test_owner_email", "")
 
     class Config:
-        env_file = ROOT_ENV_FILE
-        env_ignore_empty = True
+        env_file = Path(__file__).with_name(".env")
         extra = "ignore"
 
 
-settings = Settings(**_load_json_settings())
+settings = Settings()

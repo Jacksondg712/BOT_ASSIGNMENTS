@@ -1,0 +1,76 @@
+import logging
+from typing import List, Optional
+
+from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.errors import SlackApiError
+
+logger = logging.getLogger(__name__)
+
+EMOJI_REVIEWING = "eyes"
+EMOJI_SUCCESS   = "heavy-check-mark"
+EMOJI_ERROR     = "x"
+
+
+class SlackService:
+    """
+    Wrapper sobre AsyncWebClient que concentra todas las operaciones Slack
+    usadas por los bots de reasignación. Recibe el token explícitamente para
+    que cada bot pueda usar su propia configuración sin importar settings globales.
+    """
+
+    def __init__(self, token: str):
+        self.client = AsyncWebClient(token=token)
+
+    async def get_user_email(self, user_id: str) -> Optional[str]:
+        try:
+            resp = await self.client.users_info(user=user_id)
+            if resp["ok"]:
+                return resp["user"]["profile"].get("email")
+        except SlackApiError as e:
+            logger.error("Slack users_info error para %s: %s", user_id, e.response["error"])
+        return None
+
+    async def add_reaction(self, channel: str, ts: str, emoji: str) -> None:
+        try:
+            await self.client.reactions_add(channel=channel, timestamp=ts, name=emoji)
+        except SlackApiError as e:
+            if e.response.get("error") != "already_reacted":
+                logger.warning("Slack reactions_add '%s' error: %s", emoji, e.response["error"])
+
+    async def remove_reaction(self, channel: str, ts: str, emoji: str) -> None:
+        try:
+            await self.client.reactions_remove(channel=channel, timestamp=ts, name=emoji)
+        except SlackApiError as e:
+            if e.response.get("error") != "no_reaction":
+                logger.warning("Slack reactions_remove '%s' error: %s", emoji, e.response["error"])
+
+    async def post_message(
+        self,
+        channel: str,
+        text: str,
+        thread_ts: Optional[str] = None,
+    ) -> bool:
+        try:
+            kwargs: dict = {"channel": channel, "text": text}
+            if thread_ts:
+                kwargs["thread_ts"] = thread_ts
+            await self.client.chat_postMessage(**kwargs)
+            return True
+        except SlackApiError as e:
+            logger.error("Slack post_message error: %s", e.response["error"])
+            return False
+
+    async def post_blocks(
+        self,
+        channel: str,
+        blocks: List[dict],
+        text: str = "Resultados",
+        thread_ts: Optional[str] = None,
+    ) -> None:
+        try:
+            kwargs: dict = {"channel": channel, "blocks": blocks, "text": text}
+            if thread_ts:
+                kwargs["thread_ts"] = thread_ts
+            await self.client.chat_postMessage(**kwargs)
+        except SlackApiError as e:
+            logger.error("Slack post_blocks error: %s", e.response["error"])

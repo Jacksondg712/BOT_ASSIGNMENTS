@@ -169,7 +169,7 @@ https://app.apollo.io/#/contacts/contact-1
                 }
 
             async def get_activities(self, record_type, record_id):
-                return []
+                raise AssertionError("No se debe bloquear por /activities para reasignar owner.")
 
             async def update_owner(self, record_type, record_id, new_owner_id):
                 self.updated_owner_id = new_owner_id
@@ -188,7 +188,7 @@ https://app.apollo.io/#/contacts/contact-1
                 return False
 
             def owner_has_activity(self, activities, owner_id, owner_name, owner_email):
-                return False
+                raise AssertionError("No se debe bloquear por actividad ambigua de Apollo.")
 
             def is_inactive(self, last_activity_date):
                 return True

@@ -1,59 +1,61 @@
-import json
+import sys as _sys
 from pathlib import Path
 
 from pydantic_settings import BaseSettings
 
-ROOT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
-ROOT_SETTINGS_FILE = Path(__file__).resolve().parents[1] / "settings.json"
+# Carga la sección "salesforce" del app_config.json raíz
+try:
+    from shared.app_config import load_section as _load
+except ImportError:
+    _root = str(Path(__file__).parent.parent)
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    from shared.app_config import load_section as _load
 
+_cfg = _load("salesforce")
 
-def _load_json_settings() -> dict[str, object]:
-    if not ROOT_SETTINGS_FILE.exists():
-        return {}
-
-    with ROOT_SETTINGS_FILE.open(encoding="utf-8") as file:
-        payload = json.load(file)
-
-    if not isinstance(payload, dict):
-        raise ValueError(f"{ROOT_SETTINGS_FILE} debe contener un objeto JSON.")
-
-    return {
-        key.lower(): value
-        for key, value in payload.items()
-        if value not in ("", None)
-    }
+# fco_allowed_assignee_titles puede ser lista (JSON) o string (env var heredado)
+_fco_titles = _cfg.get(
+    "fco_allowed_assignee_titles",
+    ["Business Development Executive", "Partnership Sales Executive", "Jr. Business Development Manager"],
+)
+if isinstance(_fco_titles, list):
+    _fco_titles = ",".join(_fco_titles)
 
 
 class Settings(BaseSettings):
-    # Slack
+    # ------------------------------------------------------------------ #
+    #  SECRETOS — deben estar en variables de entorno (Vercel / .env)     #
+    # ------------------------------------------------------------------ #
     slack_bot_token: str = ""
     slack_signing_secret: str = ""
-    slack_salesforce_request_channel_id: str = ""
-    slack_test_channel_id: str = ""
-    slack_manual_review_channel_id: str = "C0B4PUF4GTV"
 
-    # Salesforce
-    salesforce_base_url: str = "https://your-instance.my.salesforce.com"
-    salesforce_login_url: str = "https://login.salesforce.com"
-    salesforce_api_version: str = "v61.0"
+    # Salesforce: usar OAuth (client_id + client_secret) O SOAP (username + password + token)
     salesforce_client_id: str = ""
     salesforce_client_secret: str = ""
     salesforce_username: str = ""
     salesforce_password: str = ""
     salesforce_security_token: str = ""
-    salesforce_activity_window_days: int = 30
-    salesforce_fco_allowed_assignee_titles: str = (
-        "Business Development Executive,"
-        "Partnership Sales Executive,"
-        "Jr. Business Development Manager"
-    )
-    sales_test_owner_email: str = ""
-    sales_test_owner_name: str = ""
+
+    # ------------------------------------------------------------------ #
+    #  CONFIGURACIÓN — valores desde app_config.json (sin env necesario)  #
+    # ------------------------------------------------------------------ #
+    slack_salesforce_request_channel_id: str = _cfg.get("request_channel_id", "")
+    slack_test_channel_id: str = _cfg.get("test_channel_id", "")
+
+    salesforce_base_url: str = _cfg.get("base_url", "https://your-instance.my.salesforce.com")
+    salesforce_login_url: str = _cfg.get("login_url", "https://login.salesforce.com")
+    salesforce_api_version: str = _cfg.get("api_version", "v61.0")
+
+    salesforce_activity_window_days: int = int(_cfg.get("activity_window_days", 30))
+    salesforce_fco_allowed_assignee_titles: str = _fco_titles
+
+    sales_test_owner_email: str = _cfg.get("test_owner_email", "")
+    sales_test_owner_name: str = _cfg.get("test_owner_name", "")
 
     class Config:
-        env_file = ROOT_ENV_FILE
-        env_ignore_empty = True
+        env_file = Path(__file__).with_name(".env")
         extra = "ignore"
 
 
-settings = Settings(**_load_json_settings())
+settings = Settings()

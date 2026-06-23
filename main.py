@@ -1,4 +1,4 @@
-import json
+﻿import json
 import logging
 import re
 import unicodedata
@@ -6,9 +6,7 @@ from typing import Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
-from slack_sdk.errors import SlackApiError
 from slack_sdk.signature import SignatureVerifier
-from slack_sdk.web.async_client import AsyncWebClient
 
 from BOT_SLACK_APOLLO.config import settings as apollo_settings
 from BOT_SLACK_APOLLO.services.reassignment import (
@@ -34,7 +32,6 @@ app = FastAPI(
 
 _REQUEST_SALESFORCE = "salesforce"
 _REQUEST_APOLLO = "apollo"
-_MAX_FORWARD_TEXT_LENGTH = 2800
 _REQUESTER_LINE_RE = re.compile(
     r"solicitud\s+enviada\s+por[^\n<]*<@([A-Z0-9]+)>",
     re.IGNORECASE,
@@ -53,7 +50,7 @@ async def health():
     }
 
 
-@app.post("/events")
+@app.post("/events", include_in_schema=False)
 @app.post("/slack/events")
 async def slack_events(request: Request, background_tasks: BackgroundTasks):
     body_bytes = await request.body()
@@ -103,17 +100,7 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
         return {"ok": True}
 
     if not route:
-        request_type = _extract_request_type_label(text) or "No detectado"
-        background_tasks.add_task(
-            _handle_unsupported_request,
-            source="Slack Router",
-            reason=f"Tipo de solicitud no soportado: {request_type}",
-            original_text=text,
-            original_channel=event_channel,
-            message_ts=event_ts,
-            requester_slack_id=requester_slack_id,
-        )
-        return {"ok": True, "route": "MANUAL_REVIEW"}
+        return {"ok": True, "route": "UNSUPPORTED"}
 
     if route == _REQUEST_SALESFORCE:
         background_tasks.add_task(
@@ -163,18 +150,6 @@ def _get_slack_signing_secret() -> str:
     return salesforce_secret or apollo_secret
 
 
-def _get_slack_bot_token() -> str:
-    return salesforce_settings.slack_bot_token.strip() or apollo_settings.slack_bot_token.strip()
-
-
-def _get_manual_review_channel_id() -> str:
-    return (
-        salesforce_settings.slack_manual_review_channel_id.strip()
-        or apollo_settings.slack_manual_review_channel_id.strip()
-        or "C0B4PUF4GTV"
-    )
-
-
 def _detect_request_route(text: str) -> Optional[str]:
     normalized = _normalized_for_match(text)
     is_salesforce = "reasignacion lead account" in normalized
@@ -188,116 +163,6 @@ def _detect_request_route(text: str) -> Optional[str]:
     if is_apollo:
         return _REQUEST_APOLLO
     return None
-
-
-def _extract_request_type_label(text: str) -> Optional[str]:
-    for line in (text or "").splitlines():
-        match = re.search(r"tipo\s+de\s+solicitud\s*:\s*(?P<value>.+)", line, re.IGNORECASE)
-        if match:
-            return match.group("value").strip() or None
-    return None
-
-
-async def _forward_to_manual_review(
-    *,
-    source: str,
-    reason: str,
-    original_text: str,
-    original_channel: Optional[str],
-    message_ts: Optional[str],
-    requester_slack_id: Optional[str] = None,
-    details: Optional[str] = None,
-) -> bool:
-    manual_channel = _get_manual_review_channel_id()
-    bot_token = _get_slack_bot_token()
-    if not manual_channel or not bot_token:
-        logger.warning("No se pudo reenviar a revision manual: falta canal o token Slack.")
-        return False
-
-    requester = f"<@{requester_slack_id}>" if requester_slack_id else "No identificado"
-    original_ref = (
-        f"<#{original_channel}> / `{message_ts}`"
-        if original_channel and message_ts
-        else "No disponible"
-    )
-    text = "\n".join(
-        [
-            ":warning: *Solicitud enviada a revision manual*",
-            f"*Origen:* {source}",
-            f"*Motivo:* {reason}",
-            f"*Solicitante:* {requester}",
-            f"*Mensaje original:* {original_ref}",
-        ]
-    )
-    if details:
-        text += f"\n*Detalle:*\n{_truncate_text(details)}"
-    text += f"\n*Solicitud original:*\n```{_truncate_text(original_text)}```"
-
-    try:
-        await AsyncWebClient(token=bot_token).chat_postMessage(channel=manual_channel, text=text)
-        return True
-    except SlackApiError as exc:
-        logger.error("Slack manual review forward error: %s", exc.response["error"])
-        return False
-
-
-async def _handle_unsupported_request(
-    *,
-    source: str,
-    reason: str,
-    original_text: str,
-    original_channel: Optional[str],
-    message_ts: Optional[str],
-    requester_slack_id: Optional[str] = None,
-) -> None:
-    thread_message = (
-        "⚠️ Esta solicitud no fue procesada automaticamente.\n"
-        f"*Motivo:* {reason}\n"
-        f"Fue enviada al canal de revision manual `{_get_manual_review_channel_id()}`."
-    )
-    if original_channel and message_ts:
-        await _post_slack_message(original_channel, thread_message, thread_ts=message_ts)
-
-    forwarded = await _forward_to_manual_review(
-        source=source,
-        reason=reason,
-        original_text=original_text,
-        original_channel=original_channel,
-        message_ts=message_ts,
-        requester_slack_id=requester_slack_id,
-        details=thread_message,
-    )
-    if not forwarded and original_channel and message_ts:
-        await _post_slack_message(
-            original_channel,
-            (
-                "⚠️ No pude reenviar esta solicitud al canal manual "
-                f"`{_get_manual_review_channel_id()}`. Revisa que el bot este agregado "
-                "al canal y tenga `chat:write`."
-            ),
-            thread_ts=message_ts,
-        )
-
-
-async def _post_slack_message(
-    channel: str,
-    text: str,
-    thread_ts: Optional[str] = None,
-) -> bool:
-    bot_token = _get_slack_bot_token()
-    if not bot_token:
-        logger.warning("No se pudo publicar en Slack: falta token.")
-        return False
-
-    try:
-        kwargs = {"channel": channel, "text": text}
-        if thread_ts:
-            kwargs["thread_ts"] = thread_ts
-        await AsyncWebClient(token=bot_token).chat_postMessage(**kwargs)
-        return True
-    except SlackApiError as exc:
-        logger.error("Slack post message error: %s", exc.response["error"])
-        return False
 
 
 def _extract_requester_slack_id(text: str) -> Optional[str]:
@@ -344,13 +209,6 @@ def _normalized_for_match(value: object) -> str:
     text = unicodedata.normalize("NFKD", str(value or ""))
     without_accents = "".join(char for char in text if not unicodedata.combining(char))
     return re.sub(r"[^a-z0-9]+", " ", without_accents.lower()).strip()
-
-
-def _truncate_text(value: str) -> str:
-    text = str(value or "").strip()
-    if len(text) <= _MAX_FORWARD_TEXT_LENGTH:
-        return text
-    return text[: _MAX_FORWARD_TEXT_LENGTH - 30].rstrip() + "\n... [truncado]"
 
 
 _verifier = SignatureVerifier(_get_slack_signing_secret())
