@@ -27,14 +27,7 @@
 
     "activity_window_days": 30,
 
-    "_comment2": "Títulos permitidos para el Assigned To del First Contact Out (SDR flow)",
-    "fco_allowed_assignee_titles": [
-      "Business Development Executive",
-      "Partnership Sales Executive",
-      "Jr. Business Development Manager"
-    ],
-
-    "_comment3": "Overrides opcionales para testing (dejar vacío en producción)",
+    "_comment2": "Overrides opcionales para testing (dejar vacío en producción)",
     "test_owner_email": "",
     "test_owner_name": ""
   }

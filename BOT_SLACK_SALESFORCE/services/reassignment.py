@@ -4,14 +4,14 @@ import unicodedata
 from typing import List, Optional
 
 try:
-    from ..config import settings
+    from ..config import fco_allowed_assignee_titles, settings
     from ..models.schemas import SalesforceRequestResult
     from ..slack_formatter import format_results_blocks
     from ..utils.url_parser import extract_salesforce_records
     from .salesforce_client import SalesforceApiError, SalesforceAuthError, SalesforceClient
     from .slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
 except ImportError:
-    from config import settings
+    from config import fco_allowed_assignee_titles, settings
     from models.schemas import SalesforceRequestResult
     from slack_formatter import format_results_blocks
     from services.salesforce_client import SalesforceApiError, SalesforceAuthError, SalesforceClient
@@ -983,17 +983,13 @@ def _user_has_allowed_fco_assignee_title(user: dict) -> bool:
 
 
 def _allowed_fco_assignee_titles() -> set[str]:
-    return {
-        _normalized(title)
-        for title in settings.salesforce_fco_allowed_assignee_titles.split(",")
-        if title.strip()
-    }
+    return {_normalized(title) for title in fco_allowed_assignee_titles if title.strip()}
 
 
 def _allowed_fco_assignee_titles_label() -> str:
     titles = [
         title.strip()
-        for title in settings.salesforce_fco_allowed_assignee_titles.split(",")
+        for title in fco_allowed_assignee_titles
         if title.strip()
     ]
     if len(titles) <= 1:

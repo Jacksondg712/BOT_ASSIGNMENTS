@@ -1,3 +1,4 @@
+import json as _json
 import sys as _sys
 from pathlib import Path
 
@@ -14,13 +15,9 @@ except ImportError:
 
 _cfg = _load("salesforce")
 
-# fco_allowed_assignee_titles puede ser lista (JSON) o string (env var heredado)
-_fco_titles = _cfg.get(
-    "fco_allowed_assignee_titles",
-    ["Business Development Executive", "Partnership Sales Executive", "Jr. Business Development Manager"],
-)
-if isinstance(_fco_titles, list):
-    _fco_titles = ",".join(_fco_titles)
+# Títulos permitidos para el FCO — editar BOT_SLACK_SALESFORCE/fco_titles.json
+_fco_path = Path(__file__).with_name("fco_titles.json")
+fco_allowed_assignee_titles: list = _json.loads(_fco_path.read_text(encoding="utf-8"))
 
 
 class Settings(BaseSettings):
@@ -48,7 +45,6 @@ class Settings(BaseSettings):
     salesforce_api_version: str = _cfg.get("api_version", "v61.0")
 
     salesforce_activity_window_days: int = int(_cfg.get("activity_window_days", 30))
-    salesforce_fco_allowed_assignee_titles: str = _fco_titles
 
     sales_test_owner_email: str = _cfg.get("test_owner_email", "")
     sales_test_owner_name: str = _cfg.get("test_owner_name", "")

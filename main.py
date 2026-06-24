@@ -70,15 +70,20 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
     event = body.get("event", {})
     event_type = event.get("type")
     event_subtype = event.get("subtype")
+
+    # Ignorar inmediatamente eventos que nunca deben procesarse.
+    # message_changed cubre ediciones y unfurl de URLs; sin este filtro el bot
+    # procesaría el mismo formulario dos veces (el unfurl del link de Salesforce
+    # dispara message_changed con el mismo contenido original).
+    _SKIP_SUBTYPES = {"message_deleted", "message_changed"}
+    if event_subtype in _SKIP_SUBTYPES:
+        return {"ok": True}
+
     event_channel = event.get("channel")
     event_ts = event.get("ts")
     event_thread_ts = event.get("thread_ts")
-
-    # Para message_changed (mensaje editado), Slack anida el contenido nuevo en event.message.
-    # Extraemos ese objeto para poder leer text/blocks correctamente.
-    inner = event.get("message", event) if event_subtype == "message_changed" else event
-    event_user = inner.get("user") or event.get("user")
-    text = _event_text(inner)
+    event_user = event.get("user")
+    text = _event_text(event)
     requester_slack_id = _extract_requester_slack_id(text) or event_user
     route = _detect_request_route(text)
 
@@ -91,11 +96,6 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
         route,
         text[:600],
     )
-
-    # Mensajes que nunca queremos procesar aunque tengan keywords
-    _SKIP_SUBTYPES = {"message_deleted"}
-    if event_subtype in _SKIP_SUBTYPES:
-        return {"ok": True}
 
     is_thread_reply = bool(event_thread_ts) and event_thread_ts != event_ts
 
