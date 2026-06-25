@@ -192,13 +192,18 @@ async def handle_request(
     is_successful = bool(results) and all(result.action == "processed" for result in results)
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS if is_successful else EMOJI_ERROR)
     if not is_successful:
-        blocks = format_results_blocks(results, team or "Salesforce")
-        await slack_svc.post_blocks(
-            channel_id,
-            blocks,
-            text="Resultados Salesforce",
-            thread_ts=message_ts,
-        )
+        if await slack_svc.has_bot_reply_in_thread(channel_id, message_ts):
+            logger.info(
+                "El bot ya publicó en el hilo %s — omitiendo mensaje duplicado.", message_ts
+            )
+        else:
+            blocks = format_results_blocks(results, team or "Salesforce")
+            await slack_svc.post_blocks(
+                channel_id,
+                blocks,
+                text="Resultados Salesforce",
+                thread_ts=message_ts,
+            )
 
 
 async def _handle_sdr_record(

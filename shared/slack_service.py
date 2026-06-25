@@ -74,3 +74,19 @@ class SlackService:
             await self.client.chat_postMessage(**kwargs)
         except SlackApiError as e:
             logger.error("Slack post_blocks error: %s", e.response["error"])
+
+    async def has_bot_reply_in_thread(self, channel: str, thread_ts: str) -> bool:
+        """True si el bot ya publicó al menos un mensaje en el hilo (excluyendo el mensaje raíz)."""
+        try:
+            result = await self.client.conversations_replies(
+                channel=channel, ts=thread_ts, limit=20
+            )
+            for msg in result.get("messages", []):
+                if msg.get("ts") == thread_ts:
+                    continue  # El mensaje raíz es el formulario, no la respuesta del bot
+                if msg.get("bot_id"):
+                    return True
+            return False
+        except SlackApiError as e:
+            logger.warning("conversations_replies error: %s", e.response["error"])
+            return False  # Si falla la verificación, permitir el post
