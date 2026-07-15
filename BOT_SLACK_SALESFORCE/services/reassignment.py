@@ -197,9 +197,9 @@ async def handle_request(
 
     is_successful = bool(results) and all(result.action == "processed" for result in results)
     if not is_successful:
-        if await slack_svc.has_bot_reply_in_thread(channel_id, message_ts):
+        if await slack_svc.already_finalized(channel_id, message_ts):
             logger.info(
-                "El bot ya publicó en el hilo %s — omitiendo mensaje duplicado.", message_ts
+                "Formulario %s ya finalizado — omitiendo mensaje duplicado.", message_ts
             )
             return
         blocks = format_results_blocks(results, team or "Salesforce")

@@ -387,9 +387,9 @@ async def handle_request(
                 f"solo procesa {record_label}(s)._"
             )
 
-        if await slack_svc.has_bot_reply_in_thread(channel_id, message_ts):
+        if await slack_svc.already_finalized(channel_id, message_ts):
             logger.info(
-                "El bot ya publicó en el hilo %s — omitiendo mensaje duplicado.", message_ts
+                "Formulario %s ya finalizado — omitiendo mensaje duplicado.", message_ts
             )
             return
         await slack_svc.post_message(channel_id, thread_msg, thread_ts=message_ts)

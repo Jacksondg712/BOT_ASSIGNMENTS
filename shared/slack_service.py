@@ -99,3 +99,15 @@ class SlackService:
         except SlackApiError as e:
             logger.warning("conversations_replies error: %s", e.response["error"])
             return False  # Si falla la verificación, permitir el post
+
+    async def already_finalized(self, channel: str, ts: str) -> bool:
+        """True si el bot ya procesó este formulario: tiene reacción final O ya respondió en el hilo.
+
+        Cubre dos escenarios:
+        - Reacción final existe: la primera invocación completó (éxito sin post de hilo incluido).
+        - Reply en hilo: la primera invocación ya posteó el resultado (procesamiento concurrente).
+        """
+        existing = await self.get_reaction_names(channel, ts)
+        if EMOJI_SUCCESS in existing or EMOJI_ERROR in existing:
+            return True
+        return await self.has_bot_reply_in_thread(channel, ts)
