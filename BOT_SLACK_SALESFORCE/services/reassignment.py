@@ -53,6 +53,12 @@ async def handle_request(
         logger.info("Evento sin channel_id o message_ts. No se ejecuta flujo Salesforce.")
         return
 
+    # Guarda temprana: si ya existe ✅ o ❌, la primera invocación ya terminó.
+    existing = await slack_svc.get_reaction_names(channel_id, message_ts)
+    if EMOJI_SUCCESS in existing or EMOJI_ERROR in existing:
+        logger.info("Formulario %s ya finalizado — ignorando invocación duplicada.", message_ts)
+        return
+
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
 
     records = extract_salesforce_records(text)
@@ -190,20 +196,21 @@ async def handle_request(
                 )
 
     is_successful = bool(results) and all(result.action == "processed" for result in results)
-    await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS if is_successful else EMOJI_ERROR)
     if not is_successful:
         if await slack_svc.has_bot_reply_in_thread(channel_id, message_ts):
             logger.info(
                 "El bot ya publicó en el hilo %s — omitiendo mensaje duplicado.", message_ts
             )
-        else:
-            blocks = format_results_blocks(results, team or "Salesforce")
-            await slack_svc.post_blocks(
-                channel_id,
-                blocks,
-                text="Resultados Salesforce",
-                thread_ts=message_ts,
-            )
+            return
+        blocks = format_results_blocks(results, team or "Salesforce")
+        await slack_svc.post_blocks(
+            channel_id,
+            blocks,
+            text="Resultados Salesforce",
+            thread_ts=message_ts,
+        )
+    # La reacción final va después del post para que el check del hilo funcione como mutex
+    await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS if is_successful else EMOJI_ERROR)
 
 
 async def _handle_sdr_record(

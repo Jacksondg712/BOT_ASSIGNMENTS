@@ -240,6 +240,12 @@ async def handle_request(
     allowed_record_types: tuple[str, ...] = ("contact",),
     mode: str = "contacts_by_requester",
 ) -> None:
+    # Guarda temprana: si ya existe ✅ o ❌, la primera invocación ya terminó.
+    existing = await slack_svc.get_reaction_names(channel_id, message_ts)
+    if EMOJI_SUCCESS in existing or EMOJI_ERROR in existing:
+        logger.info("Formulario %s ya finalizado — ignorando invocación duplicada.", message_ts)
+        return
+
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
 
     all_records = extract_apollo_records(text)
@@ -381,11 +387,16 @@ async def handle_request(
                 f"solo procesa {record_label}(s)._"
             )
 
+        if await slack_svc.has_bot_reply_in_thread(channel_id, message_ts):
+            logger.info(
+                "El bot ya publicó en el hilo %s — omitiendo mensaje duplicado.", message_ts
+            )
+            return
         await slack_svc.post_message(channel_id, thread_msg, thread_ts=message_ts)
-        if has_success:
-            await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS)
-        else:
-            await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
+        # Reaccion final despues del post para que el check del hilo funcione como mutex
+        await slack_svc.add_reaction(
+            channel_id, message_ts, EMOJI_SUCCESS if has_success else EMOJI_ERROR
+        )
         return
 
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS)

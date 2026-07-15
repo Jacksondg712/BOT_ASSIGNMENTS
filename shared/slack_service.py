@@ -30,6 +30,15 @@ class SlackService:
             logger.error("Slack users_info error para %s: %s", user_id, e.response["error"])
         return None
 
+    async def get_reaction_names(self, channel: str, ts: str) -> set:
+        """Devuelve el conjunto de nombres de reacciones que ya existen en el mensaje."""
+        try:
+            result = await self.client.reactions_get(channel=channel, timestamp=ts)
+            return {r["name"] for r in result.get("message", {}).get("reactions", [])}
+        except SlackApiError as e:
+            logger.warning("reactions_get error: %s", e.response["error"])
+            return set()
+
     async def add_reaction(self, channel: str, ts: str, emoji: str) -> None:
         try:
             await self.client.reactions_add(channel=channel, timestamp=ts, name=emoji)
