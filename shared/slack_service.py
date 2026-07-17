@@ -20,6 +20,17 @@ class SlackService:
 
     def __init__(self, token: str):
         self.client = AsyncWebClient(token=token)
+        self._bot_id: Optional[str] = None
+
+    async def _get_bot_id(self) -> Optional[str]:
+        if self._bot_id:
+            return self._bot_id
+        try:
+            result = await self.client.auth_test()
+            self._bot_id = result.get("bot_id")
+        except SlackApiError as e:
+            logger.warning("auth_test error: %s", e.response["error"])
+        return self._bot_id
 
     async def get_user_email(self, user_id: str) -> Optional[str]:
         try:
@@ -85,15 +96,24 @@ class SlackService:
             logger.error("Slack post_blocks error: %s", e.response["error"])
 
     async def has_bot_reply_in_thread(self, channel: str, thread_ts: str) -> bool:
-        """True si el bot ya publicó al menos un mensaje en el hilo (excluyendo el mensaje raíz)."""
+        """True si ESTE bot ya publicó al menos un mensaje en el hilo (excluyendo el mensaje raíz).
+
+        Compara bot_id para no confundir las respuestas automáticas del Slack Workflow
+        ('Tu solicitud fue recibida...') con las respuestas de este bot.
+        """
+        our_bot_id = await self._get_bot_id()
         try:
             result = await self.client.conversations_replies(
                 channel=channel, ts=thread_ts, limit=20
             )
             for msg in result.get("messages", []):
                 if msg.get("ts") == thread_ts:
-                    continue  # El mensaje raíz es el formulario, no la respuesta del bot
-                if msg.get("bot_id"):
+                    continue  # El mensaje raíz es el formulario
+                msg_bot_id = msg.get("bot_id")
+                if not msg_bot_id:
+                    continue
+                # Si no pudimos obtener nuestro bot_id, cualquier bot reply cuenta
+                if our_bot_id is None or msg_bot_id == our_bot_id:
                     return True
             return False
         except SlackApiError as e:
