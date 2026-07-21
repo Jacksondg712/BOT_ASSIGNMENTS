@@ -255,6 +255,27 @@ async def _handle_sdr_record(
             reason="El registro no tiene OwnerId disponible.",
         )
 
+
+    if object_type == "Account":
+        open_opps = await salesforce.find_open_opportunities(record_id)
+        if open_opps:
+            opp_lines = "\n".join(
+                f"• {opp.get('Name') or opp.get('Id', '?')} — Stage: {opp.get('StageName', '?')}"
+                for opp in open_opps
+            )
+            return SalesforceRequestResult(
+                record_id=record_id,
+                record_type=object_type,
+                record_name=record_name,
+                url=record_url,
+                action="skipped",
+                reason=(
+                    "Rechazado: el Account tiene oportunidades activas (Stage != Closed Lost). "
+                    "Solo se puede reasignar cuando todas las oportunidades esten en Closed Lost:\n"
+                    + opp_lines
+                ),
+            )
+
     recent_activity = await salesforce.find_recent_owner_activity(
         record_id=record_id,
         object_type=object_type,
@@ -399,6 +420,27 @@ async def _handle_non_sdr_record(
             action="error",
             reason="El registro no tiene OwnerId disponible.",
         )
+
+
+    if object_type == "Account":
+        open_opps = await salesforce.find_open_opportunities(record_id)
+        if open_opps:
+            opp_lines = "\n".join(
+                f"• {opp.get('Name') or opp.get('Id', '?')} — Stage: {opp.get('StageName', '?')}"
+                for opp in open_opps
+            )
+            return SalesforceRequestResult(
+                record_id=record_id,
+                record_type=object_type,
+                record_name=record_name,
+                url=record_url,
+                action="skipped",
+                reason=(
+                    "Rechazado: el Account tiene oportunidades activas (Stage != Closed Lost). "
+                    "Solo se puede reasignar cuando todas las oportunidades esten en Closed Lost:\n"
+                    + opp_lines
+                ),
+            )
 
     recent_activity = await salesforce.find_recent_owner_activity(
         record_id=record_id,

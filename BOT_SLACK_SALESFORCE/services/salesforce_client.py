@@ -76,6 +76,20 @@ class SalesforceClient:
         record["object_type"] = object_type
         return record
 
+    async def find_open_opportunities(self, account_id: str) -> list[dict[str, Any]]:
+        """Retorna las Opportunities del Account que NO están en Closed Lost.
+
+        Si la lista no está vacía, el Account tiene oportunidades activas y no debe reasignarse.
+        Solo aplica a Account; los Leads no tienen Opportunities asociadas.
+        """
+        return await self.query_all(
+            "SELECT Id, Name, StageName, CloseDate "
+            "FROM Opportunity "
+            f"WHERE AccountId = {_soql_quote(account_id)} "
+            "AND StageName != 'Closed Lost' "
+            "LIMIT 10"
+        )
+
     async def update_record_owner(
         self,
         record_id: str,
