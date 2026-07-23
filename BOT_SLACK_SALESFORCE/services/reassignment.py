@@ -1,6 +1,7 @@
 ﻿import logging
 import re
 import unicodedata
+from datetime import date as _date
 from typing import List, Optional
 
 try:
@@ -257,24 +258,29 @@ async def _handle_sdr_record(
 
 
     if object_type == "Account":
-        open_opps = await salesforce.find_open_opportunities(record_id)
-        if open_opps:
-            opp_lines = "\n".join(
-                f"• {opp.get('Name') or opp.get('Id', '?')} — Stage: {opp.get('StageName', '?')}"
-                for opp in open_opps
-            )
-            return SalesforceRequestResult(
-                record_id=record_id,
-                record_type=object_type,
-                record_name=record_name,
-                url=record_url,
-                action="skipped",
-                reason=(
-                    "Rechazado: el Account tiene oportunidades activas (Stage != Closed Lost). "
-                    "Solo se puede reasignar cuando todas las oportunidades esten en Closed Lost:\n"
-                    + opp_lines
-                ),
-            )
+        recent_opp = await salesforce.find_most_recent_opportunity(record_id)
+        if recent_opp:
+            close_date_str = recent_opp.get("CloseDate") or ""
+            try:
+                close_date = _date.fromisoformat(close_date_str)
+            except (ValueError, TypeError):
+                close_date = None
+            if close_date and close_date > _date.today():
+                opp_name = recent_opp.get("Name") or recent_opp.get("Id", "?")
+                stage = recent_opp.get("StageName", "?")
+                return SalesforceRequestResult(
+                    record_id=record_id,
+                    record_type=object_type,
+                    record_name=record_name,
+                    url=record_url,
+                    action="skipped",
+                    reason=(
+                        f"Rechazado: la oportunidad mas reciente '{opp_name}' "
+                        f"(Stage: {stage}) tiene Close Date {close_date_str}, "
+                        "una fecha futura. Solo se puede reasignar cuando "
+                        "el Close Date de la oportunidad mas reciente ya haya pasado."
+                    ),
+                )
 
     recent_activity = await salesforce.find_recent_owner_activity(
         record_id=record_id,
@@ -423,24 +429,29 @@ async def _handle_non_sdr_record(
 
 
     if object_type == "Account":
-        open_opps = await salesforce.find_open_opportunities(record_id)
-        if open_opps:
-            opp_lines = "\n".join(
-                f"• {opp.get('Name') or opp.get('Id', '?')} — Stage: {opp.get('StageName', '?')}"
-                for opp in open_opps
-            )
-            return SalesforceRequestResult(
-                record_id=record_id,
-                record_type=object_type,
-                record_name=record_name,
-                url=record_url,
-                action="skipped",
-                reason=(
-                    "Rechazado: el Account tiene oportunidades activas (Stage != Closed Lost). "
-                    "Solo se puede reasignar cuando todas las oportunidades esten en Closed Lost:\n"
-                    + opp_lines
-                ),
-            )
+        recent_opp = await salesforce.find_most_recent_opportunity(record_id)
+        if recent_opp:
+            close_date_str = recent_opp.get("CloseDate") or ""
+            try:
+                close_date = _date.fromisoformat(close_date_str)
+            except (ValueError, TypeError):
+                close_date = None
+            if close_date and close_date > _date.today():
+                opp_name = recent_opp.get("Name") or recent_opp.get("Id", "?")
+                stage = recent_opp.get("StageName", "?")
+                return SalesforceRequestResult(
+                    record_id=record_id,
+                    record_type=object_type,
+                    record_name=record_name,
+                    url=record_url,
+                    action="skipped",
+                    reason=(
+                        f"Rechazado: la oportunidad mas reciente '{opp_name}' "
+                        f"(Stage: {stage}) tiene Close Date {close_date_str}, "
+                        "una fecha futura. Solo se puede reasignar cuando "
+                        "el Close Date de la oportunidad mas reciente ya haya pasado."
+                    ),
+                )
 
     recent_activity = await salesforce.find_recent_owner_activity(
         record_id=record_id,

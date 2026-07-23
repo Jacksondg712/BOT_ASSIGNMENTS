@@ -76,19 +76,20 @@ class SalesforceClient:
         record["object_type"] = object_type
         return record
 
-    async def find_open_opportunities(self, account_id: str) -> list[dict[str, Any]]:
-        """Retorna las Opportunities del Account que NO están en Closed Lost.
+    async def find_most_recent_opportunity(self, account_id: str) -> Optional[dict[str, Any]]:
+        """Retorna la Opportunity con CloseDate mas reciente del Account.
 
-        Si la lista no está vacía, el Account tiene oportunidades activas y no debe reasignarse.
+        Se usa para verificar si el Close Date ya paso antes de permitir la reasignacion.
         Solo aplica a Account; los Leads no tienen Opportunities asociadas.
         """
-        return await self.query_all(
+        records = await self.query_all(
             "SELECT Id, Name, StageName, CloseDate "
             "FROM Opportunity "
             f"WHERE AccountId = {_soql_quote(account_id)} "
-            "AND StageName != 'Closed Lost' "
-            "LIMIT 10"
+            "ORDER BY CloseDate DESC "
+            "LIMIT 1"
         )
+        return records[0] if records else None
 
     async def update_record_owner(
         self,
