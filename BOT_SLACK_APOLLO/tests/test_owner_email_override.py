@@ -198,6 +198,7 @@ https://app.apollo.io/#/contacts/contact-1
             "FakeSlack",
             (),
             {
+                "get_reaction_names": AsyncMock(return_value=set()),
                 "add_reaction": AsyncMock(),
                 "post_message": AsyncMock(),
                 "get_user_email": AsyncMock(return_value="ezequiel.hinojal@openenglish.com"),

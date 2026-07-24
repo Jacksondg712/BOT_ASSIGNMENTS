@@ -62,6 +62,33 @@ async def handle_request(
 
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
 
+    try:
+        await _process_request(text, requester_slack_id, channel_id, message_ts)
+    except Exception as exc:
+        # Red de seguridad: sin esto, cualquier error no anticipado antes o despues del
+        # loop por-registro deja el mensaje colgado solo con 👀 para siempre, porque
+        # BackgroundTasks de FastAPI no reporta la excepcion a ningun lado visible.
+        logger.exception(
+            "Error inesperado procesando solicitud Salesforce (channel=%s ts=%s)",
+            channel_id,
+            message_ts,
+        )
+        if await slack_svc.already_finalized(channel_id, message_ts):
+            return
+        await slack_svc.post_message(
+            channel_id,
+            f"❌ Ocurrió un error inesperado al procesar la solicitud: {exc}",
+            thread_ts=message_ts,
+        )
+        await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
+
+
+async def _process_request(
+    text: str,
+    requester_slack_id: Optional[str],
+    channel_id: str,
+    message_ts: str,
+) -> None:
     records = extract_salesforce_records(text)
     team = detect_team(text)
     request_type = detect_request_type(text)
