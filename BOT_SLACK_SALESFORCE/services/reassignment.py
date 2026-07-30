@@ -265,7 +265,8 @@ async def _handle_sdr_record(
                 close_date = _date.fromisoformat(close_date_str)
             except (ValueError, TypeError):
                 close_date = None
-            if close_date and close_date > _date.today():
+            if (close_date and close_date > _date.today()
+                    and recent_opp.get("StageName") != "Closed Lost"):
                 opp_name = recent_opp.get("Name") or recent_opp.get("Id", "?")
                 stage = recent_opp.get("StageName", "?")
                 return SalesforceRequestResult(
@@ -436,7 +437,8 @@ async def _handle_non_sdr_record(
                 close_date = _date.fromisoformat(close_date_str)
             except (ValueError, TypeError):
                 close_date = None
-            if close_date and close_date > _date.today():
+            if (close_date and close_date > _date.today()
+                    and recent_opp.get("StageName") != "Closed Lost"):
                 opp_name = recent_opp.get("Name") or recent_opp.get("Id", "?")
                 stage = recent_opp.get("StageName", "?")
                 return SalesforceRequestResult(
