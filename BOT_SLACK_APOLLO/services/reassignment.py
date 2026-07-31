@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import logging
 import re
 import unicodedata
@@ -65,10 +65,10 @@ def _normalize(text: str) -> str:
         ("Ã­", "i"),
         ("Ã³", "o"),
         ("Ãº", "u"),
-        ("Ã", "A"),
+        ("Ã", "A"),
         ("Ã‰", "E"),
-        ("Ã", "I"),
-        ("Ã"", "O"),
+        ("Ã", "I"),
+        ("Ã“", "O"),
         ("Ãš", "U"),
     ):
         text = text.replace(source, target)
@@ -248,32 +248,6 @@ async def handle_request(
 
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
 
-    try:
-        await _run_apollo_flow(
-            text, requester_slack_id, channel_id, message_ts,
-            owner_name_override, owner_email_override, owner_override_required,
-            allowed_record_types, mode,
-        )
-    except asyncio.CancelledError:
-        logger.warning("Flujo Apollo cancelado para %s — forzando emoji final", message_ts)
-        await asyncio.shield(slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR))
-        raise
-    except Exception:
-        logger.exception("Error inesperado en flujo Apollo para %s", message_ts)
-        await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
-
-
-async def _run_apollo_flow(
-    text: str,
-    requester_slack_id: Optional[str],
-    channel_id: str,
-    message_ts: str,
-    owner_name_override: Optional[str] = None,
-    owner_email_override: Optional[str] = None,
-    owner_override_required: bool = False,
-    allowed_record_types: tuple[str, ...] = ("contact",),
-    mode: str = "contacts_by_requester",
-) -> None:
     all_records = extract_apollo_records(text)
     selected_records = [
         (record_type, record_id)
@@ -288,7 +262,7 @@ async def _run_apollo_flow(
         await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
         await slack_svc.post_message(
             channel_id,
-            f"âŒ {reason}",
+            f"âŒ {reason}",
             thread_ts=message_ts,
         )
         return
@@ -402,16 +376,16 @@ async def _run_apollo_flow(
         for result in results:
             if result.action == "error":
                 error_lines.append(
-                    f"âŒ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
+                    f"âŒ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
                 )
             elif result.action == "skipped":
                 error_lines.append(
-                    f"â­ï¸ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
+                    f"â­ï¸ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
                 )
 
         success_count = sum(1 for result in results if result.action == "reassigned")
         summary_ok = (
-            f"âœ"ï¸ {success_count} {record_label}(s) reasignado(s) correctamente.\n" if has_success else ""
+            f"âœ”ï¸ {success_count} {record_label}(s) reasignado(s) correctamente.\n" if has_success else ""
         )
         thread_msg = (
             f"{summary_ok}"
@@ -440,7 +414,7 @@ async def _run_apollo_flow(
     if ignored_count:
         await slack_svc.post_message(
             channel_id,
-            f"âœ"ï¸ Todos los {record_label}(s) fueron asignados a *{new_owner_name}*.\n"
+            f"âœ”ï¸ Todos los {record_label}(s) fueron asignados a *{new_owner_name}*.\n"
             f"_Nota: {ignored_count} link(s) de Apollo fueron ignorados por no ser {record_label}(s)._",
             thread_ts=message_ts,
         )
@@ -468,7 +442,7 @@ async def _fail(
     reason: str,
 ) -> None:
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
-    await slack_svc.post_message(channel_id, f"âŒ {reason}", thread_ts=message_ts)
+    await slack_svc.post_message(channel_id, f"âŒ {reason}", thread_ts=message_ts)
 
 
 async def _evaluate_and_reassign(

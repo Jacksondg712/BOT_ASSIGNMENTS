@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -9,9 +10,13 @@ from slack_sdk.signature import SignatureVerifier
 try:
     from .config import settings
     from .services.reassignment import get_request_config, handle_request
+    from .services.slack_service import EMOJI_ERROR, SlackService
 except ImportError:
     from config import settings
     from services.reassignment import get_request_config, handle_request
+    from services.slack_service import EMOJI_ERROR, SlackService
+
+_slack = SlackService()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,6 +37,32 @@ _REQUESTER_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _SLACK_USER_MENTION_RE = re.compile(r"<@([A-Z0-9]+)>")
+
+
+async def _safe_handle_request(
+    text: str,
+    requester_slack_id,
+    channel_id: str,
+    message_ts: str,
+    owner_name_override=None,
+    owner_email_override=None,
+    owner_override_required=False,
+    allowed_record_types=("contact",),
+    mode="contacts_by_requester",
+) -> None:
+    try:
+        await handle_request(
+            text, requester_slack_id, channel_id, message_ts,
+            owner_name_override, owner_email_override, owner_override_required,
+            allowed_record_types, mode,
+        )
+    except asyncio.CancelledError:
+        logger.warning("Flujo Apollo cancelado para %s — forzando emoji final", message_ts)
+        await asyncio.shield(_slack.add_reaction(channel_id, message_ts, EMOJI_ERROR))
+        raise
+    except Exception:
+        logger.exception("Error inesperado en flujo Apollo para %s", message_ts)
+        await asyncio.shield(_slack.add_reaction(channel_id, message_ts, EMOJI_ERROR))
 
 
 @app.get("/health")
@@ -131,7 +162,7 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
         )
 
         background_tasks.add_task(
-            handle_request,
+            _safe_handle_request,
             text=text,
             requester_slack_id=requester_slack_id,
             channel_id=event_channel,
