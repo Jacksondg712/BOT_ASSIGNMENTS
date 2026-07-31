@@ -351,7 +351,18 @@ async def handle_request(
 
     async def bounded_eval(record_type: str, record_id: str) -> ReassignmentResult:
         async with semaphore:
-            return await _evaluate_and_reassign(record_type, record_id, new_owner_id, new_owner_name)
+            try:
+                return await _evaluate_and_reassign(record_type, record_id, new_owner_id, new_owner_name)
+            except Exception as exc:
+                logger.exception("Error inesperado evaluando %s/%s", record_type, record_id)
+                return ReassignmentResult(
+                    record_id=record_id,
+                    record_type=record_type,
+                    record_name=record_id,
+                    url=build_apollo_url(record_type, record_id),
+                    action="error",
+                    reason=f"Error inesperado: {exc}",
+                )
 
     tasks = [bounded_eval(record_type, record_id) for record_type, record_id in selected_records]
     results: List[ReassignmentResult] = await asyncio.gather(*tasks)

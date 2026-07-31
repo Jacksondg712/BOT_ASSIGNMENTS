@@ -62,6 +62,19 @@ async def handle_request(
 
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
 
+    try:
+        await _run_salesforce_flow(text, requester_slack_id, channel_id, message_ts)
+    except Exception:
+        logger.exception("Error inesperado en flujo Salesforce para %s", message_ts)
+        await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
+
+
+async def _run_salesforce_flow(
+    text: str,
+    requester_slack_id: Optional[str],
+    channel_id: str,
+    message_ts: str,
+) -> None:
     records = extract_salesforce_records(text)
     team = detect_team(text)
     request_type = detect_request_type(text)
