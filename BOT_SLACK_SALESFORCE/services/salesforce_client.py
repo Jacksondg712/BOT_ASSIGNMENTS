@@ -63,13 +63,19 @@ class SalesforceClient:
         if not object_type:
             return None
 
-        records = await self.query_all(
-            "SELECT Id, Name, OwnerId, Owner.Name "
-            f"FROM {object_type} "
-            f"WHERE Id = {_soql_quote(record_id)} "
-            "LIMIT 1"
-        )
+        logger.info("SF get_record: %s/%s", object_type, record_id)
+        try:
+            records = await self.query_all(
+                "SELECT Id, Name, OwnerId, Owner.Name "
+                f"FROM {object_type} "
+                f"WHERE Id = {_soql_quote(record_id)} "
+                "LIMIT 1"
+            )
+        except Exception:
+            logger.exception("SF get_record error: %s/%s", object_type, record_id)
+            return None
         if not records:
+            logger.info("SF get_record: %s/%s no encontrado", object_type, record_id)
             return None
 
         record = records[0]
@@ -82,6 +88,7 @@ class SalesforceClient:
         Se usa para verificar si el Close Date ya paso antes de permitir la reasignacion.
         Solo aplica a Account; los Leads no tienen Opportunities asociadas.
         """
+        logger.info("SF find_most_recent_opportunity: account=%s", account_id)
         records = await self.query_all(
             "SELECT Id, Name, StageName, CloseDate "
             "FROM Opportunity "
@@ -101,6 +108,7 @@ class SalesforceClient:
         if not object_type:
             raise SalesforceApiError(f"Objeto Salesforce no soportado para {record_id}")
 
+        logger.info("SF update_record_owner: %s/%s → owner=%s", object_type, record_id, owner_id)
         response = await self._request(
             "PATCH",
             f"/services/data/{self._api_version}/sobjects/{object_type}/{record_id}",
@@ -115,6 +123,7 @@ class SalesforceClient:
         owner_id: str,
         days: int,
     ) -> Optional[dict[str, Any]]:
+        logger.info("SF find_recent_owner_activity: %s/%s owner=%s days=%s", object_type, record_id, owner_id, days)
         relation_clause = self._task_relation_clause(record_id, object_type)
         if not relation_clause:
             return None
@@ -151,6 +160,8 @@ class SalesforceClient:
         task_types: Iterable[str],
         days: int,
     ) -> list[dict[str, Any]]:
+        task_types_list = list(task_types)
+        logger.info("SF get_reassignment_tasks: %s/%s types=%s days=%s", object_type, record_id, task_types_list, days)
         relation_clause = self._task_relation_clause(record_id, object_type)
         if not relation_clause:
             return []
@@ -176,7 +187,7 @@ class SalesforceClient:
             f"SELECT {', '.join(select_fields)} "
             "FROM Task "
             f"WHERE ({relation_clause}) "
-            f"AND {task_type_field} IN ({_csv_quoted(task_types)}) "
+            f"AND {task_type_field} IN ({_csv_quoted(task_types_list)}) "
             f"AND CreatedDate = LAST_N_DAYS:{int(days)} "
             "ORDER BY CreatedDate DESC "
             "LIMIT 100"
@@ -186,6 +197,7 @@ class SalesforceClient:
         return records
 
     async def get_user(self, user_id: str) -> Optional[dict[str, Any]]:
+        logger.info("SF get_user: %s", user_id)
         records = await self.query_all(
             "SELECT Id, Name, Email, IsActive, Title, Profile.Name, UserRole.Name "
             "FROM User "
@@ -199,6 +211,7 @@ class SalesforceClient:
         email: Optional[str] = None,
         name: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
+        logger.info("SF find_active_user: email=%s name=%s", email, name)
         filters = ["IsActive = true"]
         if email:
             filters.append(f"Email = {_soql_quote(email)}")

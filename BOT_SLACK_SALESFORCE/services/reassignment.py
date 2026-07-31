@@ -1,4 +1,5 @@
-﻿import logging
+﻿import asyncio
+import logging
 import re
 import unicodedata
 from datetime import date as _date
@@ -64,6 +65,10 @@ async def handle_request(
 
     try:
         await _run_salesforce_flow(text, requester_slack_id, channel_id, message_ts)
+    except asyncio.CancelledError:
+        logger.warning("Flujo Salesforce cancelado (Vercel shutdown) para %s — forzando emoji final", message_ts)
+        await asyncio.shield(slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR))
+        raise
     except Exception:
         logger.exception("Error inesperado en flujo Salesforce para %s", message_ts)
         await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
