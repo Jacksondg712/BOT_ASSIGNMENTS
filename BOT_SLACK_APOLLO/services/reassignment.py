@@ -100,7 +100,7 @@ def build_apollo_reassignment_config(text: str) -> dict:
         "owner_name_override": None,
         "owner_email_override": None,
         "owner_override_required": False,
-        "allowed_record_types": ("contact", "account"),
+        "allowed_record_types": ("contact",),
     }
 
 
@@ -506,6 +506,26 @@ async def _evaluate_and_reassign(
             ),
             previous_owner=owner_name,
         )
+
+    if record_type == "contact":
+        account_id = record.get("account_id")
+        if account_id:
+            company = await apollo.get_account(account_id)
+            if company:
+                blocking_status = apollo.get_blocking_account_status(company)
+                if blocking_status:
+                    return ReassignmentResult(
+                        record_id=record_id,
+                        record_type=record_type,
+                        record_name=record_name,
+                        url=url,
+                        action="skipped",
+                        reason=(
+                            f"El contacto no puede ser reasignado porque la empresa "
+                            f"tiene Status: *{blocking_status}*."
+                        ),
+                        previous_owner=owner_name,
+                    )
 
     if apollo.has_recent_ownership_assignment(record):
         return ReassignmentResult(

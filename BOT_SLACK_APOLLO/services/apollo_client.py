@@ -349,6 +349,37 @@ class ApolloClient:
         )
         return last_assignment_date >= threshold
 
+    def get_blocking_account_status(self, account: dict) -> Optional[str]:
+        """Devuelve el nombre legible del status bloqueante de la empresa, o None si no bloquea.
+
+        Bloquea la reasignacion del contacto si la empresa tiene Status:
+        Do not contact, Active Opportunity Really, o Active.
+        """
+        if self.is_do_not_contact(account):
+            return "Do not contact"
+        if self.has_active_opportunity_really_status(account):
+            return "Active Opportunity Really"
+        if self._has_active_account_status(account):
+            return "Active"
+        return None
+
+    def _has_active_account_status(self, account: dict) -> bool:
+        """True si el campo de stage/status de la empresa tiene el valor exacto 'Active'."""
+        for path, value in self._walk_payload(account):
+            if not isinstance(value, str) or not value:
+                continue
+            normalized_path = self._normalize_text(path)
+            normalized_value = self._normalize_text(value)
+            if normalized_value == "active" and any(
+                kw in normalized_path for kw in ("stage", "status")
+            ):
+                logger.info(
+                    "Status 'Active' detectado en empresa Apollo: path=%s value=%r",
+                    path, value,
+                )
+                return True
+        return False
+
     def _has_truthy_flag(
         self,
         payload: Any,
