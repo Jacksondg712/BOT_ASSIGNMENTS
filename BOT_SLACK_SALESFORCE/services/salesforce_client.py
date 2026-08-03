@@ -1,6 +1,7 @@
 import logging
 import unicodedata
 from dataclasses import dataclass
+from datetime import date as _date, timedelta
 from html import escape
 from typing import Any, Iterable, Optional
 from xml.etree import ElementTree as ET
@@ -82,21 +83,38 @@ class SalesforceClient:
         record["object_type"] = object_type
         return record
 
-    async def find_most_recent_opportunity(self, account_id: str) -> Optional[dict[str, Any]]:
-        """Retorna la Opportunity con CloseDate mas reciente del Account.
+    async def find_blocking_opportunity(self, account_id: str) -> Optional[dict[str, Any]]:
+        """Retorna la Opportunity que bloquea la reasignacion del Account, si existe.
 
-        Se usa para verificar si el Close Date ya paso antes de permitir la reasignacion.
-        Solo aplica a Account; los Leads no tienen Opportunities asociadas.
+        Prioridad:
+        1. Closed Won con CloseDate en los ultimos 365 dias.
+        2. Oportunidad abierta (Stage != Closed Won/Closed Lost) con CloseDate futuro.
         """
-        logger.info("SF find_most_recent_opportunity: account=%s", account_id)
-        records = await self.query_all(
+        logger.info("SF find_blocking_opportunity: account=%s", account_id)
+        one_year_ago = (_date.today() - timedelta(days=365)).isoformat()
+
+        closed_won = await self.query_all(
             "SELECT Id, Name, StageName, CloseDate "
             "FROM Opportunity "
             f"WHERE AccountId = {_soql_quote(account_id)} "
+            "AND StageName = 'Closed Won' "
+            f"AND CloseDate >= {one_year_ago} "
             "ORDER BY CloseDate DESC "
             "LIMIT 1"
         )
-        return records[0] if records else None
+        if closed_won:
+            return closed_won[0]
+
+        open_future = await self.query_all(
+            "SELECT Id, Name, StageName, CloseDate "
+            "FROM Opportunity "
+            f"WHERE AccountId = {_soql_quote(account_id)} "
+            "AND StageName NOT IN ('Closed Won', 'Closed Lost') "
+            "AND CloseDate > TODAY "
+            "ORDER BY CloseDate ASC "
+            "LIMIT 1"
+        )
+        return open_future[0] if open_future else None
 
     async def update_record_owner(
         self,

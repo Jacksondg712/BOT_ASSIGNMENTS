@@ -2,7 +2,6 @@
 import logging
 import re
 import unicodedata
-from datetime import date as _date
 from typing import List, Optional
 
 try:
@@ -232,6 +231,48 @@ async def _run_salesforce_flow(
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS if is_successful else EMOJI_ERROR)
 
 
+async def _check_account_opportunity_block(
+    record_id: str,
+    object_type: str,
+    record_name: str,
+    record_url: str,
+) -> Optional[SalesforceRequestResult]:
+    if object_type != "Account":
+        return None
+
+    blocking_opp = await salesforce.find_blocking_opportunity(record_id)
+    if not blocking_opp:
+        return None
+
+    opp_name = blocking_opp.get("Name") or blocking_opp.get("Id", "?")
+    stage = blocking_opp.get("StageName", "?")
+    close_date_str = blocking_opp.get("CloseDate") or "?"
+
+    if stage == "Closed Won":
+        reason = (
+            f"Rechazado: la Opportunity '{opp_name}' "
+            f"(Stage: {stage}, Close Date: {close_date_str}) "
+            "fue ganada en el ultimo ano. No se puede reasignar una cuenta "
+            "con una oportunidad Closed Won reciente."
+        )
+    else:
+        reason = (
+            f"Rechazado: la Opportunity '{opp_name}' "
+            f"(Stage: {stage}, Close Date: {close_date_str}) "
+            "tiene Close Date futuro. Solo se puede reasignar cuando "
+            "no existan oportunidades abiertas con Close Date futuro."
+        )
+
+    return SalesforceRequestResult(
+        record_id=record_id,
+        record_type=object_type,
+        record_name=record_name,
+        url=record_url,
+        action="skipped",
+        reason=reason,
+    )
+
+
 async def _handle_sdr_record(
     record_type: str,
     record_id: str,
@@ -275,31 +316,9 @@ async def _handle_sdr_record(
         )
 
 
-    if object_type == "Account":
-        recent_opp = await salesforce.find_most_recent_opportunity(record_id)
-        if recent_opp:
-            close_date_str = recent_opp.get("CloseDate") or ""
-            try:
-                close_date = _date.fromisoformat(close_date_str)
-            except (ValueError, TypeError):
-                close_date = None
-            if (close_date and close_date > _date.today()
-                    and recent_opp.get("StageName") != "Closed Lost"):
-                opp_name = recent_opp.get("Name") or recent_opp.get("Id", "?")
-                stage = recent_opp.get("StageName", "?")
-                return SalesforceRequestResult(
-                    record_id=record_id,
-                    record_type=object_type,
-                    record_name=record_name,
-                    url=record_url,
-                    action="skipped",
-                    reason=(
-                        f"Rechazado: la oportunidad mas reciente '{opp_name}' "
-                        f"(Stage: {stage}) tiene Close Date {close_date_str}, "
-                        "una fecha futura. Solo se puede reasignar cuando "
-                        "el Close Date de la oportunidad mas reciente ya haya pasado."
-                    ),
-                )
+    block = await _check_account_opportunity_block(record_id, object_type, record_name, record_url)
+    if block:
+        return block
 
     recent_activity = await salesforce.find_recent_owner_activity(
         record_id=record_id,
@@ -447,31 +466,9 @@ async def _handle_non_sdr_record(
         )
 
 
-    if object_type == "Account":
-        recent_opp = await salesforce.find_most_recent_opportunity(record_id)
-        if recent_opp:
-            close_date_str = recent_opp.get("CloseDate") or ""
-            try:
-                close_date = _date.fromisoformat(close_date_str)
-            except (ValueError, TypeError):
-                close_date = None
-            if (close_date and close_date > _date.today()
-                    and recent_opp.get("StageName") != "Closed Lost"):
-                opp_name = recent_opp.get("Name") or recent_opp.get("Id", "?")
-                stage = recent_opp.get("StageName", "?")
-                return SalesforceRequestResult(
-                    record_id=record_id,
-                    record_type=object_type,
-                    record_name=record_name,
-                    url=record_url,
-                    action="skipped",
-                    reason=(
-                        f"Rechazado: la oportunidad mas reciente '{opp_name}' "
-                        f"(Stage: {stage}) tiene Close Date {close_date_str}, "
-                        "una fecha futura. Solo se puede reasignar cuando "
-                        "el Close Date de la oportunidad mas reciente ya haya pasado."
-                    ),
-                )
+    block = await _check_account_opportunity_block(record_id, object_type, record_name, record_url)
+    if block:
+        return block
 
     recent_activity = await salesforce.find_recent_owner_activity(
         record_id=record_id,
