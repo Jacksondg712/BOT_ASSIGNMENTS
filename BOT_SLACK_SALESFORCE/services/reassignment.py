@@ -36,7 +36,7 @@ _SUPPORTED_TEAMS = {
 }
 _REASSIGNMENT_TEAMS = {"SDR", "Partnership", "Business Development", "Customer Success"}
 _NON_SDR_REASSIGNMENT_TEAMS = {"Partnership", "Business Development", "Customer Success"}
-_SDR_TASK_TYPES = ("Prospecting", "First Contact Out")
+_SDR_TASK_TYPES = ("Prospecting", "First Contact Out", "First Contact In")
 _NON_SDR_TASK_TYPES = ("Prospecting", "Meeting Scheduled")
 _REQUEST_TYPE_REASSIGNMENT = "Reasignacion Lead/Account"
 _COMPLETE_STATUSES = {"complete", "completed"}
@@ -347,19 +347,7 @@ async def _handle_sdr_record(
         _SDR_TASK_TYPES,
         days=salesforce_activity_window_days(),
     )
-    candidate = await _find_sdr_owner_candidate(tasks)
-    if not candidate:
-        return SalesforceRequestResult(
-            record_id=record_id,
-            record_type=object_type,
-            record_name=record_name,
-            url=record_url,
-            action="skipped",
-            reason=await _sdr_validation_rejection_reason(tasks),
-        )
 
-    validation_user = candidate["validation_user"]
-    assigned_user = candidate["assigned_user"]
     new_owner = await _resolve_sdr_assignment_owner(
         requested_owner_name=requested_owner_name,
         requested_owner_email=requested_owner_email,
@@ -381,8 +369,38 @@ async def _handle_sdr_record(
 
     new_owner_id = new_owner["Id"]
     new_owner_name = new_owner.get("Name") or new_owner_id
-    validation_user_name = validation_user.get("Name") or validation_user.get("Id") or "desconocido"
-    assigned_user_name = assigned_user.get("Name") or assigned_user.get("Id") or "desconocido"
+
+    # Camino A: Prospecting Complete + First Contact Out del mismo creador
+    candidate = await _find_sdr_owner_candidate(tasks)
+    if candidate:
+        validation_user = candidate["validation_user"]
+        assigned_user = candidate["assigned_user"]
+        validation_user_name = validation_user.get("Name") or validation_user.get("Id") or "desconocido"
+        assigned_user_name = assigned_user.get("Name") or assigned_user.get("Id") or "desconocido"
+        success_reason = (
+            f"Asignado a {new_owner_name}. Validado Prospecting Complete y "
+            "First Contact Out de los ultimos "
+            f"{salesforce_activity_window_days()} dias creados por {validation_user_name}. "
+            f"Assigned To del FCO validado con titulo permitido: {assigned_user_name}."
+        )
+    else:
+        # Camino B: First Contact In creado por el mismo SDR que solicita
+        fci_task = _find_fci_task_by_creator(tasks, new_owner_id)
+        if not fci_task:
+            return SalesforceRequestResult(
+                record_id=record_id,
+                record_type=object_type,
+                record_name=record_name,
+                url=record_url,
+                action="skipped",
+                reason=await _sdr_validation_rejection_reason(tasks, new_owner_id),
+            )
+        success_reason = (
+            f"Asignado a {new_owner_name}. Validado First Contact In "
+            f"de los ultimos {salesforce_activity_window_days()} dias "
+            "creado por el mismo SDR solicitante."
+        )
+
     if new_owner_id == current_owner_id:
         return SalesforceRequestResult(
             record_id=record_id,
@@ -413,13 +431,8 @@ async def _handle_sdr_record(
         record_name=record_name,
         url=record_url,
         action="processed",
-        reason=(
-            f"Asignado a {new_owner_name}. Validado Prospecting Complete y "
-            "First Contact Out de los ultimos "
-            f"{salesforce_activity_window_days()} dias creados por {validation_user_name}. "
-            f"Assigned To del FCO validado con titulo permitido: {assigned_user_name}."
-        ),
-        )
+        reason=success_reason,
+    )
 
 
 async def _handle_non_sdr_record(
@@ -661,6 +674,17 @@ async def _find_sdr_owner_candidate(tasks: List[dict]) -> Optional[dict]:
     return None
 
 
+def _find_fci_task_by_creator(tasks: List[dict], creator_id: str) -> Optional[dict]:
+    return next(
+        (
+            task for task in tasks
+            if _normalized(_task_type_value(task)) == "first contact in"
+            and _task_creator_id(task) == creator_id
+        ),
+        None,
+    )
+
+
 def _find_non_sdr_owner_candidate(tasks: List[dict], requested_owner_id: str) -> Optional[dict]:
     prospecting_tasks = [
         task
@@ -775,7 +799,7 @@ def _has_not_started_prospecting_and_meeting(
     )
 
 
-async def _sdr_validation_rejection_reason(tasks: List[dict]) -> str:
+async def _sdr_validation_rejection_reason(tasks: List[dict], requester_sf_id: Optional[str] = None) -> str:
     prospecting_tasks = [
         task for task in tasks if _normalized(_task_type_value(task)) == "prospecting"
     ]
@@ -831,10 +855,24 @@ async def _sdr_validation_rejection_reason(tasks: List[dict]) -> str:
                     f"{_allowed_fco_assignee_titles_label()} en Salesforce."
                 )
 
+    fci_tasks = [task for task in tasks if _normalized(_task_type_value(task)) == "first contact in"]
+    if not fci_tasks:
+        reasons.append(
+            "First Contact In: no encontre la tarea relacionada al registro en los ultimos "
+            f"{salesforce_activity_window_days()} dias."
+        )
+    elif requester_sf_id and not any(_task_creator_id(task) == requester_sf_id for task in fci_tasks):
+        reasons.append("First Contact In: existe, pero no fue creada por el SDR solicitante.")
+
     if not reasons:
         return "No se pudo validar la combinacion SDR requerida."
 
-    return "\n".join(f"- {reason}" for reason in reasons)
+    intro = (
+        "Ninguna combinacion valida para SDR "
+        "(A: Prospecting Complete + First Contact Out del mismo usuario; "
+        "B: First Contact In del SDR solicitante):\n"
+    )
+    return intro + "\n".join(f"- {reason}" for reason in reasons)
 
 
 def _invalid_prospecting_reason(tasks: List[dict]) -> str:
