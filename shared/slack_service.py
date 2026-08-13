@@ -30,6 +30,8 @@ class SlackService:
             self._bot_id = result.get("bot_id")
         except SlackApiError as e:
             logger.warning("auth_test error: %s", e.response["error"])
+        except Exception as e:
+            logger.warning("auth_test error inesperado: %s", e)
         return self._bot_id
 
     async def get_user_email(self, user_id: str) -> Optional[str]:
@@ -39,6 +41,8 @@ class SlackService:
                 return resp["user"]["profile"].get("email")
         except SlackApiError as e:
             logger.error("Slack users_info error para %s: %s", user_id, e.response["error"])
+        except Exception as e:
+            logger.error("Slack users_info error inesperado para %s: %s", user_id, e)
         return None
 
     async def get_reaction_names(self, channel: str, ts: str) -> set:
@@ -48,7 +52,9 @@ class SlackService:
             return {r["name"] for r in result.get("message", {}).get("reactions", [])}
         except SlackApiError as e:
             logger.warning("reactions_get error: %s", e.response["error"])
-            return set()
+        except Exception as e:
+            logger.warning("reactions_get error inesperado: %s", e)
+        return set()
 
     async def add_reaction(self, channel: str, ts: str, emoji: str) -> None:
         try:
@@ -56,6 +62,8 @@ class SlackService:
         except SlackApiError as e:
             if e.response.get("error") != "already_reacted":
                 logger.warning("Slack reactions_add '%s' error: %s", emoji, e.response["error"])
+        except Exception as e:
+            logger.warning("Slack reactions_add '%s' error inesperado: %s", emoji, e)
 
     async def remove_reaction(self, channel: str, ts: str, emoji: str) -> None:
         try:
@@ -63,6 +71,8 @@ class SlackService:
         except SlackApiError as e:
             if e.response.get("error") != "no_reaction":
                 logger.warning("Slack reactions_remove '%s' error: %s", emoji, e.response["error"])
+        except Exception as e:
+            logger.warning("Slack reactions_remove '%s' error inesperado: %s", emoji, e)
 
     async def post_message(
         self,
@@ -78,7 +88,9 @@ class SlackService:
             return True
         except SlackApiError as e:
             logger.error("Slack post_message error: %s", e.response["error"])
-            return False
+        except Exception as e:
+            logger.error("Slack post_message error inesperado: %s", e)
+        return False
 
     async def post_blocks(
         self,
@@ -94,6 +106,8 @@ class SlackService:
             await self.client.chat_postMessage(**kwargs)
         except SlackApiError as e:
             logger.error("Slack post_blocks error: %s", e.response["error"])
+        except Exception as e:
+            logger.error("Slack post_blocks error inesperado: %s", e)
 
     async def has_bot_reply_in_thread(self, channel: str, thread_ts: str) -> bool:
         """True si ESTE bot ya publicó al menos un mensaje en el hilo (excluyendo el mensaje raíz).
@@ -119,6 +133,9 @@ class SlackService:
         except SlackApiError as e:
             logger.warning("conversations_replies error: %s", e.response["error"])
             return False  # Si falla la verificación, permitir el post
+        except Exception as e:
+            logger.warning("conversations_replies error inesperado: %s", e)
+            return False
 
     async def already_finalized(self, channel: str, ts: str) -> bool:
         """True si el bot ya procesó este formulario: tiene reacción final O ya respondió en el hilo.

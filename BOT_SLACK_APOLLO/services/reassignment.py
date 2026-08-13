@@ -100,7 +100,7 @@ def build_apollo_reassignment_config(text: str) -> dict:
         "owner_name_override": None,
         "owner_email_override": None,
         "owner_override_required": False,
-        "allowed_record_types": ("contact", "account"),
+        "allowed_record_types": ("contact",),
     }
 
 
@@ -393,7 +393,18 @@ async def _process_request(
 
     async def bounded_eval(record_type: str, record_id: str) -> ReassignmentResult:
         async with semaphore:
-            return await _evaluate_and_reassign(record_type, record_id, new_owner_id, new_owner_name)
+            try:
+                return await _evaluate_and_reassign(record_type, record_id, new_owner_id, new_owner_name)
+            except Exception as exc:
+                logger.exception("Error inesperado evaluando %s/%s", record_type, record_id)
+                return ReassignmentResult(
+                    record_id=record_id,
+                    record_type=record_type,
+                    record_name=record_id,
+                    url=build_apollo_url(record_type, record_id),
+                    action="error",
+                    reason=f"Error inesperado: {exc}",
+                )
 
     tasks = [bounded_eval(record_type, record_id) for record_type, record_id in selected_records]
     results: List[ReassignmentResult] = await asyncio.gather(*tasks)
@@ -537,6 +548,26 @@ async def _evaluate_and_reassign(
             ),
             previous_owner=owner_name,
         )
+
+    if record_type == "contact":
+        account_id = record.get("account_id")
+        if account_id:
+            company = await apollo.get_account(account_id)
+            if company:
+                blocking_status = apollo.get_blocking_account_status(company)
+                if blocking_status:
+                    return ReassignmentResult(
+                        record_id=record_id,
+                        record_type=record_type,
+                        record_name=record_name,
+                        url=url,
+                        action="skipped",
+                        reason=(
+                            f"El contacto no puede ser reasignado porque la empresa "
+                            f"tiene Status: *{blocking_status}*."
+                        ),
+                        previous_owner=owner_name,
+                    )
 
     if apollo.has_recent_ownership_assignment(record):
         return ReassignmentResult(

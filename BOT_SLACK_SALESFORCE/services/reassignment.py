@@ -1,7 +1,7 @@
-﻿import logging
+﻿import asyncio
+import logging
 import re
 import unicodedata
-from datetime import date as _date
 from typing import List, Optional
 
 try:
@@ -36,7 +36,7 @@ _SUPPORTED_TEAMS = {
 }
 _REASSIGNMENT_TEAMS = {"SDR", "Partnership", "Business Development", "Customer Success"}
 _NON_SDR_REASSIGNMENT_TEAMS = {"Partnership", "Business Development", "Customer Success"}
-_SDR_TASK_TYPES = ("Prospecting", "First Contact Out")
+_SDR_TASK_TYPES = ("Prospecting", "First Contact Out", "First Contact In")
 _NON_SDR_TASK_TYPES = ("Prospecting", "Meeting Scheduled")
 _REQUEST_TYPE_REASSIGNMENT = "Reasignacion Lead/Account"
 _COMPLETE_STATUSES = {"complete", "completed"}
@@ -241,6 +241,48 @@ async def _process_request(
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS if is_successful else EMOJI_ERROR)
 
 
+async def _check_account_opportunity_block(
+    record_id: str,
+    object_type: str,
+    record_name: str,
+    record_url: str,
+) -> Optional[SalesforceRequestResult]:
+    if object_type != "Account":
+        return None
+
+    blocking_opp = await salesforce.find_blocking_opportunity(record_id)
+    if not blocking_opp:
+        return None
+
+    opp_name = blocking_opp.get("Name") or blocking_opp.get("Id", "?")
+    stage = blocking_opp.get("StageName", "?")
+    close_date_str = blocking_opp.get("CloseDate") or "?"
+
+    if stage == "Closed Won":
+        reason = (
+            f"Rechazado: la Opportunity '{opp_name}' "
+            f"(Stage: {stage}, Close Date: {close_date_str}) "
+            "fue ganada en el ultimo ano. No se puede reasignar una cuenta "
+            "con una oportunidad Closed Won reciente."
+        )
+    else:
+        reason = (
+            f"Rechazado: la Opportunity '{opp_name}' "
+            f"(Stage: {stage}, Close Date: {close_date_str}) "
+            "tiene Close Date futuro. Solo se puede reasignar cuando "
+            "no existan oportunidades abiertas con Close Date futuro."
+        )
+
+    return SalesforceRequestResult(
+        record_id=record_id,
+        record_type=object_type,
+        record_name=record_name,
+        url=record_url,
+        action="skipped",
+        reason=reason,
+    )
+
+
 async def _handle_sdr_record(
     record_type: str,
     record_id: str,
@@ -284,31 +326,9 @@ async def _handle_sdr_record(
         )
 
 
-    if object_type == "Account":
-        recent_opp = await salesforce.find_most_recent_opportunity(record_id)
-        if recent_opp:
-            close_date_str = recent_opp.get("CloseDate") or ""
-            try:
-                close_date = _date.fromisoformat(close_date_str)
-            except (ValueError, TypeError):
-                close_date = None
-            if (close_date and close_date > _date.today()
-                    and recent_opp.get("StageName") != "Closed Lost"):
-                opp_name = recent_opp.get("Name") or recent_opp.get("Id", "?")
-                stage = recent_opp.get("StageName", "?")
-                return SalesforceRequestResult(
-                    record_id=record_id,
-                    record_type=object_type,
-                    record_name=record_name,
-                    url=record_url,
-                    action="skipped",
-                    reason=(
-                        f"Rechazado: la oportunidad mas reciente '{opp_name}' "
-                        f"(Stage: {stage}) tiene Close Date {close_date_str}, "
-                        "una fecha futura. Solo se puede reasignar cuando "
-                        "el Close Date de la oportunidad mas reciente ya haya pasado."
-                    ),
-                )
+    block = await _check_account_opportunity_block(record_id, object_type, record_name, record_url)
+    if block:
+        return block
 
     recent_activity = await salesforce.find_recent_owner_activity(
         record_id=record_id,
@@ -337,19 +357,7 @@ async def _handle_sdr_record(
         _SDR_TASK_TYPES,
         days=salesforce_activity_window_days(),
     )
-    candidate = await _find_sdr_owner_candidate(tasks)
-    if not candidate:
-        return SalesforceRequestResult(
-            record_id=record_id,
-            record_type=object_type,
-            record_name=record_name,
-            url=record_url,
-            action="skipped",
-            reason=await _sdr_validation_rejection_reason(tasks),
-        )
 
-    validation_user = candidate["validation_user"]
-    assigned_user = candidate["assigned_user"]
     new_owner = await _resolve_sdr_assignment_owner(
         requested_owner_name=requested_owner_name,
         requested_owner_email=requested_owner_email,
@@ -371,8 +379,38 @@ async def _handle_sdr_record(
 
     new_owner_id = new_owner["Id"]
     new_owner_name = new_owner.get("Name") or new_owner_id
-    validation_user_name = validation_user.get("Name") or validation_user.get("Id") or "desconocido"
-    assigned_user_name = assigned_user.get("Name") or assigned_user.get("Id") or "desconocido"
+
+    # Camino A: Prospecting Complete + First Contact Out del mismo creador
+    candidate = await _find_sdr_owner_candidate(tasks)
+    if candidate:
+        validation_user = candidate["validation_user"]
+        assigned_user = candidate["assigned_user"]
+        validation_user_name = validation_user.get("Name") or validation_user.get("Id") or "desconocido"
+        assigned_user_name = assigned_user.get("Name") or assigned_user.get("Id") or "desconocido"
+        success_reason = (
+            f"Asignado a {new_owner_name}. Validado Prospecting Complete y "
+            "First Contact Out de los ultimos "
+            f"{salesforce_activity_window_days()} dias creados por {validation_user_name}. "
+            f"Assigned To del FCO validado con titulo permitido: {assigned_user_name}."
+        )
+    else:
+        # Camino B: First Contact In creado por el mismo SDR que solicita
+        fci_task = _find_fci_task_by_creator(tasks, new_owner_id)
+        if not fci_task:
+            return SalesforceRequestResult(
+                record_id=record_id,
+                record_type=object_type,
+                record_name=record_name,
+                url=record_url,
+                action="skipped",
+                reason=await _sdr_validation_rejection_reason(tasks, new_owner_id),
+            )
+        success_reason = (
+            f"Asignado a {new_owner_name}. Validado First Contact In "
+            f"de los ultimos {salesforce_activity_window_days()} dias "
+            "creado por el mismo SDR solicitante."
+        )
+
     if new_owner_id == current_owner_id:
         return SalesforceRequestResult(
             record_id=record_id,
@@ -403,13 +441,8 @@ async def _handle_sdr_record(
         record_name=record_name,
         url=record_url,
         action="processed",
-        reason=(
-            f"Asignado a {new_owner_name}. Validado Prospecting Complete y "
-            "First Contact Out de los ultimos "
-            f"{salesforce_activity_window_days()} dias creados por {validation_user_name}. "
-            f"Assigned To del FCO validado con titulo permitido: {assigned_user_name}."
-        ),
-        )
+        reason=success_reason,
+    )
 
 
 async def _handle_non_sdr_record(
@@ -456,31 +489,9 @@ async def _handle_non_sdr_record(
         )
 
 
-    if object_type == "Account":
-        recent_opp = await salesforce.find_most_recent_opportunity(record_id)
-        if recent_opp:
-            close_date_str = recent_opp.get("CloseDate") or ""
-            try:
-                close_date = _date.fromisoformat(close_date_str)
-            except (ValueError, TypeError):
-                close_date = None
-            if (close_date and close_date > _date.today()
-                    and recent_opp.get("StageName") != "Closed Lost"):
-                opp_name = recent_opp.get("Name") or recent_opp.get("Id", "?")
-                stage = recent_opp.get("StageName", "?")
-                return SalesforceRequestResult(
-                    record_id=record_id,
-                    record_type=object_type,
-                    record_name=record_name,
-                    url=record_url,
-                    action="skipped",
-                    reason=(
-                        f"Rechazado: la oportunidad mas reciente '{opp_name}' "
-                        f"(Stage: {stage}) tiene Close Date {close_date_str}, "
-                        "una fecha futura. Solo se puede reasignar cuando "
-                        "el Close Date de la oportunidad mas reciente ya haya pasado."
-                    ),
-                )
+    block = await _check_account_opportunity_block(record_id, object_type, record_name, record_url)
+    if block:
+        return block
 
     recent_activity = await salesforce.find_recent_owner_activity(
         record_id=record_id,
@@ -673,6 +684,17 @@ async def _find_sdr_owner_candidate(tasks: List[dict]) -> Optional[dict]:
     return None
 
 
+def _find_fci_task_by_creator(tasks: List[dict], creator_id: str) -> Optional[dict]:
+    return next(
+        (
+            task for task in tasks
+            if _normalized(_task_type_value(task)) == "first contact in"
+            and _task_creator_id(task) == creator_id
+        ),
+        None,
+    )
+
+
 def _find_non_sdr_owner_candidate(tasks: List[dict], requested_owner_id: str) -> Optional[dict]:
     prospecting_tasks = [
         task
@@ -787,7 +809,7 @@ def _has_not_started_prospecting_and_meeting(
     )
 
 
-async def _sdr_validation_rejection_reason(tasks: List[dict]) -> str:
+async def _sdr_validation_rejection_reason(tasks: List[dict], requester_sf_id: Optional[str] = None) -> str:
     prospecting_tasks = [
         task for task in tasks if _normalized(_task_type_value(task)) == "prospecting"
     ]
@@ -843,10 +865,24 @@ async def _sdr_validation_rejection_reason(tasks: List[dict]) -> str:
                     f"{_allowed_fco_assignee_titles_label()} en Salesforce."
                 )
 
+    fci_tasks = [task for task in tasks if _normalized(_task_type_value(task)) == "first contact in"]
+    if not fci_tasks:
+        reasons.append(
+            "First Contact In: no encontre la tarea relacionada al registro en los ultimos "
+            f"{salesforce_activity_window_days()} dias."
+        )
+    elif requester_sf_id and not any(_task_creator_id(task) == requester_sf_id for task in fci_tasks):
+        reasons.append("First Contact In: existe, pero no fue creada por el SDR solicitante.")
+
     if not reasons:
         return "No se pudo validar la combinacion SDR requerida."
 
-    return "\n".join(f"- {reason}" for reason in reasons)
+    intro = (
+        "Ninguna combinacion valida para SDR "
+        "(A: Prospecting Complete + First Contact Out del mismo usuario; "
+        "B: First Contact In del SDR solicitante):\n"
+    )
+    return intro + "\n".join(f"- {reason}" for reason in reasons)
 
 
 def _invalid_prospecting_reason(tasks: List[dict]) -> str:
