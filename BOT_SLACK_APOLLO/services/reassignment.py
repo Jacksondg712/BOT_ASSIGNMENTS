@@ -442,11 +442,18 @@ async def _process_request(
 
         if await slack_svc.already_finalized(channel_id, message_ts):
             logger.info(
-                "Formulario %s ya finalizado — omitiendo mensaje duplicado.", message_ts
+                "Formulario %s ya finalizado — se omite el post duplicado, pero se "
+                "verifica igual la reaccion final.",
+                message_ts,
             )
-            return
-        await slack_svc.post_message(channel_id, thread_msg, thread_ts=message_ts)
-        # Reaccion final despues del post para que el check del hilo funcione como mutex
+        else:
+            await slack_svc.post_message(channel_id, thread_msg, thread_ts=message_ts)
+        # La reaccion final SIEMPRE se intenta, incluso si el post se omitio por duplicado.
+        # Antes, un `return` temprano aqui dejaba el mensaje colgado solo con 👀 para siempre
+        # si already_finalized detectaba (correcta o falsamente, ej. por reactions:read
+        # faltante o una carrera con otra invocacion del mismo evento) que "ya habia una
+        # respuesta en el hilo" sin que la reaccion final se hubiera llegado a agregar.
+        # add_reaction ya es idempotente (Slack ignora already_reacted).
         await slack_svc.add_reaction(
             channel_id, message_ts, EMOJI_SUCCESS if has_success else EMOJI_ERROR
         )

@@ -2,6 +2,7 @@
 import logging
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 try:
@@ -227,17 +228,24 @@ async def _process_request(
     if not is_successful:
         if await slack_svc.already_finalized(channel_id, message_ts):
             logger.info(
-                "Formulario %s ya finalizado — omitiendo mensaje duplicado.", message_ts
+                "Formulario %s ya finalizado — se omite el post duplicado, pero se "
+                "verifica igual la reaccion final.",
+                message_ts,
             )
-            return
-        blocks = format_results_blocks(results, team or "Salesforce")
-        await slack_svc.post_blocks(
-            channel_id,
-            blocks,
-            text="Resultados Salesforce",
-            thread_ts=message_ts,
-        )
-    # La reacción final va después del post para que el check del hilo funcione como mutex
+        else:
+            blocks = format_results_blocks(results, team or "Salesforce")
+            await slack_svc.post_blocks(
+                channel_id,
+                blocks,
+                text="Resultados Salesforce",
+                thread_ts=message_ts,
+            )
+    # La reaccion final SIEMPRE se intenta, incluso si el post se omitio por duplicado.
+    # Antes, un `return` temprano aqui dejaba el mensaje colgado solo con 👀 para siempre
+    # si already_finalized detectaba (correcta o falsamente, ej. por reactions:read faltante
+    # o una carrera con otra invocacion del mismo evento) que "ya habia una respuesta en el
+    # hilo" sin que la reaccion final se hubiera llegado a agregar. add_reaction ya es
+    # idempotente (Slack ignora already_reacted), asi que repetirla aqui es seguro.
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_SUCCESS if is_successful else EMOJI_ERROR)
 
 
@@ -355,8 +363,11 @@ async def _handle_sdr_record(
         record_id,
         object_type,
         _SDR_TASK_TYPES,
-        days=salesforce_activity_window_days(),
+        # Se consulta con la ventana mas amplia (Prospecting) y se filtra por tipo abajo,
+        # ya que get_reassignment_tasks aplica un unico rango de dias a todos los tipos.
+        days=max(salesforce_activity_window_days(), salesforce_activity_window_days_prospecting()),
     )
+    tasks = _filter_tasks_within_type_window(tasks)
 
     new_owner = await _resolve_sdr_assignment_owner(
         requested_owner_name=requested_owner_name,
@@ -388,9 +399,9 @@ async def _handle_sdr_record(
         validation_user_name = validation_user.get("Name") or validation_user.get("Id") or "desconocido"
         assigned_user_name = assigned_user.get("Name") or assigned_user.get("Id") or "desconocido"
         success_reason = (
-            f"Asignado a {new_owner_name}. Validado Prospecting Complete y "
-            "First Contact Out de los ultimos "
-            f"{salesforce_activity_window_days()} dias creados por {validation_user_name}. "
+            f"Asignado a {new_owner_name}. Validado Prospecting Complete de los ultimos "
+            f"{salesforce_activity_window_days_prospecting()} dias y First Contact Out de los "
+            f"ultimos {salesforce_activity_window_days()} dias, creados por {validation_user_name}. "
             f"Assigned To del FCO validado con titulo permitido: {assigned_user_name}."
         )
     else:
@@ -539,8 +550,11 @@ async def _handle_non_sdr_record(
         record_id,
         object_type,
         _NON_SDR_TASK_TYPES,
-        days=salesforce_activity_window_days(),
+        # Se consulta con la ventana mas amplia (Prospecting) y se filtra por tipo abajo,
+        # ya que get_reassignment_tasks aplica un unico rango de dias a todos los tipos.
+        days=max(salesforce_activity_window_days(), salesforce_activity_window_days_prospecting()),
     )
+    tasks = _filter_tasks_within_type_window(tasks)
     candidate = _find_non_sdr_owner_candidate(tasks, new_owner_id)
     if not candidate:
         return SalesforceRequestResult(
@@ -747,7 +761,7 @@ def _non_sdr_validation_rejection_reason(
     if not prospecting_tasks:
         reasons.append(
             "Prospecting: no encontre la tarea relacionada al registro en los ultimos "
-            f"{salesforce_activity_window_days()} dias."
+            f"{salesforce_activity_window_days_prospecting()} dias."
         )
     elif not owner_prospecting:
         reasons.append(
@@ -889,7 +903,7 @@ def _invalid_prospecting_reason(tasks: List[dict]) -> str:
     if not tasks:
         return (
             "no encontre una tarea Prospecting relacionada al registro en los ultimos "
-            f"{salesforce_activity_window_days()} dias."
+            f"{salesforce_activity_window_days_prospecting()} dias."
         )
 
     statuses = _task_statuses(tasks)
@@ -1043,6 +1057,54 @@ def _looks_like_owner_name(value: str) -> bool:
 
 def salesforce_activity_window_days() -> int:
     return max(1, int(settings.salesforce_activity_window_days))
+
+
+def salesforce_activity_window_days_prospecting() -> int:
+    return max(1, int(settings.salesforce_activity_window_days_prospecting))
+
+
+def _parse_salesforce_datetime(value: object) -> Optional[datetime]:
+    if not value:
+        return None
+    text = str(value).strip().replace("Z", "+00:00")
+    # Salesforce devuelve offsets sin ":" (ej. +0000); fromisoformat los acepta
+    # desde Python 3.11, pero normalizamos por si se corre en una version anterior.
+    match = re.match(r"^(.*[+-]\d{2})(\d{2})$", text)
+    if match:
+        text = f"{match.group(1)}:{match.group(2)}"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        logger.warning("No se pudo parsear fecha de Salesforce '%s'", value)
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _filter_tasks_within_type_window(tasks: List[dict]) -> List[dict]:
+    """Aplica la ventana de dias correcta por tipo de tarea.
+
+    get_reassignment_tasks consulta con la ventana mas amplia (la de Prospecting)
+    para no perder tareas Prospecting validas de hasta N dias. Aqui se descartan
+    las tareas que NO son Prospecting pero cayeron fuera de la ventana estandar
+    (activity_window_days), que es mas angosta.
+    """
+    prospecting_days = salesforce_activity_window_days_prospecting()
+    base_days = salesforce_activity_window_days()
+    if prospecting_days <= base_days:
+        return tasks
+
+    threshold = datetime.now(timezone.utc) - timedelta(days=base_days)
+    filtered = []
+    for task in tasks:
+        if _normalized(_task_type_value(task)) == "prospecting":
+            filtered.append(task)
+            continue
+        created = _parse_salesforce_datetime(task.get("CreatedDate"))
+        if created is None or created >= threshold:
+            filtered.append(task)
+    return filtered
 
 
 def _normalize_email(value: Optional[str]) -> Optional[str]:

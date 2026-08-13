@@ -1,14 +1,20 @@
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 try:
+    from BOT_SLACK_SALESFORCE.services import reassignment
     from BOT_SLACK_SALESFORCE.services.reassignment import (
+        _filter_tasks_within_type_window,
         _find_non_sdr_owner_candidate,
         _has_not_started_prospecting_and_meeting,
         _non_sdr_validation_rejection_reason,
         _normalize_email,
     )
 except ImportError:
+    from services import reassignment
     from services.reassignment import (
+        _filter_tasks_within_type_window,
         _find_non_sdr_owner_candidate,
         _has_not_started_prospecting_and_meeting,
         _non_sdr_validation_rejection_reason,
@@ -24,6 +30,11 @@ def _make_task(task_type: str, status: str, owner_id: str = OWNER_ID) -> dict:
         "Status": status,
         "OwnerId": owner_id,
     }
+
+
+def _created_days_ago(days: int) -> str:
+    created = datetime.now(timezone.utc) - timedelta(days=days)
+    return created.strftime("%Y-%m-%dT%H:%M:%S.000+0000")
 
 
 class FindNonSdrOwnerCandidateTests(unittest.TestCase):
@@ -160,6 +171,61 @@ class NormalizeEmailTests(unittest.TestCase):
 
     def test_uppercase_lowercased(self):
         self.assertEqual(_normalize_email("USER@EXAMPLE.COM"), "user@example.com")
+
+
+class FilterTasksWithinTypeWindowTests(unittest.TestCase):
+    """activity_window_days_prospecting: Prospecting tiene 7 dias mas de ventana
+    que el resto de tipos de tarea (Meeting Scheduled, First Contact Out/In)."""
+
+    def test_non_prospecting_task_outside_base_window_is_dropped(self):
+        tasks = [
+            _make_task("Meeting Scheduled", "Completed")
+            | {"CreatedDate": _created_days_ago(33)},
+        ]
+        with patch.object(reassignment.settings, "salesforce_activity_window_days", 30), \
+             patch.object(reassignment.settings, "salesforce_activity_window_days_prospecting", 37):
+            filtered = _filter_tasks_within_type_window(tasks)
+
+        self.assertEqual(filtered, [])
+
+    def test_prospecting_task_within_extended_window_is_kept(self):
+        tasks = [
+            _make_task("Prospecting", "Completed") | {"CreatedDate": _created_days_ago(33)},
+        ]
+        with patch.object(reassignment.settings, "salesforce_activity_window_days", 30), \
+             patch.object(reassignment.settings, "salesforce_activity_window_days_prospecting", 37):
+            filtered = _filter_tasks_within_type_window(tasks)
+
+        self.assertEqual(filtered, tasks)
+
+    def test_non_prospecting_task_within_base_window_is_kept(self):
+        tasks = [
+            _make_task("First Contact Out", "Completed") | {"CreatedDate": _created_days_ago(5)},
+        ]
+        with patch.object(reassignment.settings, "salesforce_activity_window_days", 30), \
+             patch.object(reassignment.settings, "salesforce_activity_window_days_prospecting", 37):
+            filtered = _filter_tasks_within_type_window(tasks)
+
+        self.assertEqual(filtered, tasks)
+
+    def test_task_without_parseable_date_is_kept(self):
+        tasks = [_make_task("Meeting Scheduled", "Completed")]
+        with patch.object(reassignment.settings, "salesforce_activity_window_days", 30), \
+             patch.object(reassignment.settings, "salesforce_activity_window_days_prospecting", 37):
+            filtered = _filter_tasks_within_type_window(tasks)
+
+        self.assertEqual(filtered, tasks)
+
+    def test_noop_when_prospecting_window_not_wider_than_base(self):
+        tasks = [
+            _make_task("Meeting Scheduled", "Completed")
+            | {"CreatedDate": _created_days_ago(33)},
+        ]
+        with patch.object(reassignment.settings, "salesforce_activity_window_days", 30), \
+             patch.object(reassignment.settings, "salesforce_activity_window_days_prospecting", 30):
+            filtered = _filter_tasks_within_type_window(tasks)
+
+        self.assertEqual(filtered, tasks)
 
 
 if __name__ == "__main__":
