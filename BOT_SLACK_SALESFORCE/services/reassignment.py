@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 salesforce = SalesforceClient()
 slack_svc = SlackService()
+_PROCESSING_KEYS: set[str] = set()
 
 _SUPPORTED_TEAMS = {
     "sdr": "SDR",
