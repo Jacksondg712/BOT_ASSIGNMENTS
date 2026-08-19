@@ -37,6 +37,7 @@ _REQUESTER_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _SLACK_USER_MENTION_RE = re.compile(r"<@([A-Z0-9]+)>")
+_PROCESSING_KEYS: set[str] = set()
 
 
 async def _safe_handle_request(
@@ -50,6 +51,11 @@ async def _safe_handle_request(
     allowed_record_types=("contact",),
     mode="contacts_by_requester",
 ) -> None:
+    _key = f"{channel_id}:{message_ts}"
+    if _key in _PROCESSING_KEYS:
+        logger.info("Formulario %s ya en proceso — ignorando invocacion duplicada.", message_ts)
+        return
+    _PROCESSING_KEYS.add(_key)
     try:
         await handle_request(
             text, requester_slack_id, channel_id, message_ts,
@@ -63,6 +69,8 @@ async def _safe_handle_request(
     except Exception:
         logger.exception("Error inesperado en flujo Apollo para %s", message_ts)
         await asyncio.shield(_slack.add_reaction(channel_id, message_ts, EMOJI_ERROR))
+    finally:
+        _PROCESSING_KEYS.discard(_key)
 
 
 @app.get("/health")

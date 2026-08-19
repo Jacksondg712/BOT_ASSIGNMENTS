@@ -57,9 +57,15 @@ async def handle_request(
         return
 
     # Guarda temprana: si ya existe ✅ o ❌, la primera invocación ya terminó.
+    _key = f"{channel_id}:{message_ts}"
+    if _key in _PROCESSING_KEYS:
+        logger.info("Formulario %s ya en proceso — ignorando invocacion duplicada.", message_ts)
+        return
+    _PROCESSING_KEYS.add(_key)
     existing = await slack_svc.get_reaction_names(channel_id, message_ts)
-    if EMOJI_SUCCESS in existing or EMOJI_ERROR in existing:
+    if EMOJI_REVIEWING in existing or EMOJI_SUCCESS in existing or EMOJI_ERROR in existing:
         logger.info("Formulario %s ya finalizado — ignorando invocación duplicada.", message_ts)
+        _PROCESSING_KEYS.discard(_key)
         return
 
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
@@ -83,6 +89,8 @@ async def handle_request(
             thread_ts=message_ts,
         )
         await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
+    finally:
+        _PROCESSING_KEYS.discard(_key)
 
 
 async def _process_request(

@@ -242,7 +242,7 @@ async def handle_request(
 ) -> None:
     # Guarda temprana: si ya existe ✅ o ❌, la primera invocación ya terminó.
     existing = await slack_svc.get_reaction_names(channel_id, message_ts)
-    if EMOJI_SUCCESS in existing or EMOJI_ERROR in existing:
+    if EMOJI_REVIEWING in existing or EMOJI_SUCCESS in existing or EMOJI_ERROR in existing:
         logger.info("Formulario %s ya finalizado — ignorando invocación duplicada.", message_ts)
         return
 
