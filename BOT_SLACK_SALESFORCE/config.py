@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     salesforce_api_version: str = _cfg.get("api_version", "v61.0")
 
     salesforce_activity_window_days: int = int(_cfg.get("activity_window_days", 30))
+    # Prospecting tiene 7 dias mas de ventana que el resto de tipos de tarea (Meeting
+    # Scheduled, First Contact Out/In). Si no esta configurado, cae al valor general.
+    salesforce_activity_window_days_prospecting: int = int(
+        _cfg.get("activity_window_days_prospecting", _cfg.get("activity_window_days", 30))
+    )
 
     sales_test_owner_email: str = _cfg.get("test_owner_email", "")
     sales_test_owner_name: str = _cfg.get("test_owner_name", "")

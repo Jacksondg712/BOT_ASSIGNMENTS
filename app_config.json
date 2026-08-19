@@ -26,6 +26,7 @@
     "api_version": "v61.0",
 
     "activity_window_days": 30,
+    "activity_window_days_prospecting": 37,
 
     "_comment2": "Overrides opcionales para testing (dejar vacío en producción)",
     "test_owner_email": "",

@@ -248,6 +248,48 @@ async def handle_request(
 
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_REVIEWING)
 
+    try:
+        await _process_request(
+            text=text,
+            requester_slack_id=requester_slack_id,
+            channel_id=channel_id,
+            message_ts=message_ts,
+            owner_name_override=owner_name_override,
+            owner_email_override=owner_email_override,
+            owner_override_required=owner_override_required,
+            allowed_record_types=allowed_record_types,
+            mode=mode,
+        )
+    except Exception as exc:
+        # Red de seguridad: sin esto, cualquier error no anticipado (timeout de Apollo,
+        # payload con forma inesperada, etc.) deja el mensaje colgado solo con 👀 para siempre,
+        # porque BackgroundTasks de FastAPI no reporta la excepción a ningún lado visible.
+        logger.exception(
+            "Error inesperado procesando solicitud Apollo (channel=%s ts=%s)",
+            channel_id,
+            message_ts,
+        )
+        if await slack_svc.already_finalized(channel_id, message_ts):
+            return
+        await slack_svc.post_message(
+            channel_id,
+            f"❌ Ocurrió un error inesperado al procesar la solicitud: {exc}",
+            thread_ts=message_ts,
+        )
+        await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
+
+
+async def _process_request(
+    text: str,
+    requester_slack_id: Optional[str],
+    channel_id: str,
+    message_ts: str,
+    owner_name_override: Optional[str],
+    owner_email_override: Optional[str],
+    owner_override_required: bool,
+    allowed_record_types: tuple[str, ...],
+    mode: str,
+) -> None:
     all_records = extract_apollo_records(text)
     selected_records = [
         (record_type, record_id)
@@ -262,7 +304,7 @@ async def handle_request(
         await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
         await slack_svc.post_message(
             channel_id,
-            f"âŒ {reason}",
+            f"❌ {reason}",
             thread_ts=message_ts,
         )
         return
@@ -376,16 +418,16 @@ async def handle_request(
         for result in results:
             if result.action == "error":
                 error_lines.append(
-                    f"âŒ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
+                    f"❌ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
                 )
             elif result.action == "skipped":
                 error_lines.append(
-                    f"â­ï¸ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
+                    f"⏭️ *{result.record_name}* - {result.reason}\n   <{result.url}|Ver registro en Apollo>"
                 )
 
         success_count = sum(1 for result in results if result.action == "reassigned")
         summary_ok = (
-            f"âœ”ï¸ {success_count} {record_label}(s) reasignado(s) correctamente.\n" if has_success else ""
+            f"✔️ {success_count} {record_label}(s) reasignado(s) correctamente.\n" if has_success else ""
         )
         thread_msg = (
             f"{summary_ok}"
@@ -400,11 +442,18 @@ async def handle_request(
 
         if await slack_svc.already_finalized(channel_id, message_ts):
             logger.info(
-                "Formulario %s ya finalizado — omitiendo mensaje duplicado.", message_ts
+                "Formulario %s ya finalizado — se omite el post duplicado, pero se "
+                "verifica igual la reaccion final.",
+                message_ts,
             )
-            return
-        await slack_svc.post_message(channel_id, thread_msg, thread_ts=message_ts)
-        # Reaccion final despues del post para que el check del hilo funcione como mutex
+        else:
+            await slack_svc.post_message(channel_id, thread_msg, thread_ts=message_ts)
+        # La reaccion final SIEMPRE se intenta, incluso si el post se omitio por duplicado.
+        # Antes, un `return` temprano aqui dejaba el mensaje colgado solo con 👀 para siempre
+        # si already_finalized detectaba (correcta o falsamente, ej. por reactions:read
+        # faltante o una carrera con otra invocacion del mismo evento) que "ya habia una
+        # respuesta en el hilo" sin que la reaccion final se hubiera llegado a agregar.
+        # add_reaction ya es idempotente (Slack ignora already_reacted).
         await slack_svc.add_reaction(
             channel_id, message_ts, EMOJI_SUCCESS if has_success else EMOJI_ERROR
         )
@@ -414,7 +463,7 @@ async def handle_request(
     if ignored_count:
         await slack_svc.post_message(
             channel_id,
-            f"âœ”ï¸ Todos los {record_label}(s) fueron asignados a *{new_owner_name}*.\n"
+            f"✔️ Todos los {record_label}(s) fueron asignados a *{new_owner_name}*.\n"
             f"_Nota: {ignored_count} link(s) de Apollo fueron ignorados por no ser {record_label}(s)._",
             thread_ts=message_ts,
         )
@@ -442,7 +491,7 @@ async def _fail(
     reason: str,
 ) -> None:
     await slack_svc.add_reaction(channel_id, message_ts, EMOJI_ERROR)
-    await slack_svc.post_message(channel_id, f"âŒ {reason}", thread_ts=message_ts)
+    await slack_svc.post_message(channel_id, f"❌ {reason}", thread_ts=message_ts)
 
 
 async def _evaluate_and_reassign(
