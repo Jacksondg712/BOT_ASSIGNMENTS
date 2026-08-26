@@ -126,8 +126,8 @@ class SlackService:
                 msg_bot_id = msg.get("bot_id")
                 if not msg_bot_id:
                     continue
-                # Si no pudimos obtener nuestro bot_id, cualquier bot reply cuenta
-                if our_bot_id is None or msg_bot_id == our_bot_id:
+                # Si no podemos confirmar que es nuestro bot, permitimos el post.
+                if our_bot_id is not None and msg_bot_id == our_bot_id:
                     return True
             return False
         except SlackApiError as e:
