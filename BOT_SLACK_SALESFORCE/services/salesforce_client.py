@@ -106,7 +106,7 @@ class SalesforceClient:
             return closed_won[0]
 
         open_future = await self.query_all(
-            "SELECT Id, Name, StageName, CloseDate "
+            "SELECT Id, Name, StageName, CloseDate, CreatedById "
             "FROM Opportunity "
             f"WHERE AccountId = {_soql_quote(account_id)} "
             "AND StageName NOT IN ('Closed Won', 'Closed Lost') "

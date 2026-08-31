@@ -263,6 +263,7 @@ async def _check_account_opportunity_block(
     object_type: str,
     record_name: str,
     record_url: str,
+    requested_owner_email: Optional[str] = None,
 ) -> Optional[SalesforceRequestResult]:
     if object_type != "Account":
         return None
@@ -283,11 +284,23 @@ async def _check_account_opportunity_block(
             "con una oportunidad Closed Won reciente."
         )
     else:
+        # Si el solicitante es quien creo la oportunidad, se permite la asignacion.
+        opp_creator_id = blocking_opp.get("CreatedById")
+        if opp_creator_id and requested_owner_email:
+            requester = await salesforce.find_active_user(email=requested_owner_email)
+            if requester and requester.get("Id") == opp_creator_id:
+                logger.info(
+                    "Oportunidad futura '%s' creada por el mismo solicitante (%s) — se permite la asignacion.",
+                    opp_name,
+                    requested_owner_email,
+                )
+                return None
         reason = (
             f"Rechazado: la Opportunity '{opp_name}' "
             f"(Stage: {stage}, Close Date: {close_date_str}) "
             "tiene Close Date futuro. Solo se puede reasignar cuando "
-            "no existan oportunidades abiertas con Close Date futuro."
+            "no existan oportunidades abiertas con Close Date futuro "
+            "creadas por otro usuario."
         )
 
     return SalesforceRequestResult(
@@ -343,7 +356,7 @@ async def _handle_sdr_record(
         )
 
 
-    block = await _check_account_opportunity_block(record_id, object_type, record_name, record_url)
+    block = await _check_account_opportunity_block(record_id, object_type, record_name, record_url, requested_owner_email)
     if block:
         return block
 
@@ -509,7 +522,7 @@ async def _handle_non_sdr_record(
         )
 
 
-    block = await _check_account_opportunity_block(record_id, object_type, record_name, record_url)
+    block = await _check_account_opportunity_block(record_id, object_type, record_name, record_url, requested_owner_email)
     if block:
         return block
 
