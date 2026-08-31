@@ -868,7 +868,7 @@ async def _sdr_validation_rejection_reason(tasks: List[dict], requester_sf_id: O
         )
         if not match:
             reasons.append(
-                "Prospecting y First Contact Out: no fueron creados por el mismo usuario."
+                "Prospecting + FCO: no fueron creados por el mismo usuario."
             )
         else:
             prospecting, first_contact = match
@@ -876,63 +876,51 @@ async def _sdr_validation_rejection_reason(tasks: List[dict], requester_sf_id: O
             assigned_user = await salesforce.get_user(first_contact["OwnerId"])
             if not validation_user or not validation_user.get("IsActive"):
                 reasons.append(
-                    "Prospecting: el usuario que creo la validacion no esta activo en Salesforce."
+                    "Prospecting: el creador de la tarea no esta activo en Salesforce."
                 )
             if not assigned_user or not assigned_user.get("IsActive"):
                 reasons.append(
-                    "First Contact Out: el usuario asignado en Assigned To no esta activo en Salesforce."
+                    "First Contact Out: el Assigned To no esta activo en Salesforce."
                 )
             elif not _user_has_allowed_fco_assignee_title(assigned_user):
                 reasons.append(
-                    "First Contact Out: el usuario asignado en Assigned To debe figurar como "
-                    f"{_allowed_fco_assignee_titles_label()} en Salesforce."
+                    "First Contact Out: el Assigned To debe tener titulo "
+                    f"{_allowed_fco_assignee_titles_label()}."
                 )
 
     fci_tasks = [task for task in tasks if _normalized(_task_type_value(task)) == "first contact in"]
     if not fci_tasks:
         reasons.append(
-            "First Contact In: no encontre la tarea relacionada al registro en los ultimos "
-            f"{salesforce_activity_window_days()} dias."
+            f"First Contact In: no hay tarea en los ultimos {salesforce_activity_window_days()} dias."
         )
     elif requester_sf_id and not any(_task_creator_id(task) == requester_sf_id for task in fci_tasks):
-        reasons.append("First Contact In: existe, pero no fue creada por el SDR solicitante.")
+        reasons.append("First Contact In: no fue creada por el SDR solicitante.")
 
     if not reasons:
-        return "No se pudo validar la combinacion SDR requerida."
+        return "No se cumplieron las condiciones requeridas para SDR."
 
-    intro = (
-        "Ninguna combinacion valida para SDR "
-        "(A: Prospecting Complete + First Contact Out del mismo usuario; "
-        "B: First Contact In del SDR solicitante):\n"
-    )
-    return intro + "\n".join(f"- {reason}" for reason in reasons)
+    return "\n".join(f"- {reason}" for reason in reasons)
 
 
 def _invalid_prospecting_reason(tasks: List[dict]) -> str:
     if not tasks:
-        return (
-            "no encontre una tarea Prospecting relacionada al registro en los ultimos "
-            f"{salesforce_activity_window_days_prospecting()} dias."
-        )
+        return f"no hay tarea en los ultimos {salesforce_activity_window_days_prospecting()} dias."
 
     statuses = _task_statuses(tasks)
     if not any(_normalized(task.get("Status")) in _COMPLETE_STATUSES for task in tasks):
-        return f"debe estar en Status Complete; encontre {statuses}."
+        return f"status debe ser Complete; encontre {statuses}."
 
-    return "la tarea existe, pero no tiene creador disponible para compararla."
+    return "existe pero no tiene creador disponible."
 
 
 def _invalid_first_contact_reason(tasks: List[dict]) -> str:
     if not tasks:
-        return (
-            "no encontre una tarea First Contact Out relacionada al registro en los ultimos "
-            f"{salesforce_activity_window_days()} dias."
-        )
+        return f"no hay tarea en los ultimos {salesforce_activity_window_days()} dias."
 
     if not any(task.get("OwnerId") for task in tasks):
         return "debe tener Assigned To disponible."
 
-    return "la tarea existe, pero no tiene creador disponible para compararla."
+    return "existe pero no tiene creador disponible."
 
 
 def _task_statuses(tasks: List[dict]) -> str:
