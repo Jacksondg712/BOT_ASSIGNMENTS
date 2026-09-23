@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import os as _os
 import re
+import sys as _sys
 from typing import Any
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
@@ -10,13 +12,19 @@ from slack_sdk.signature import SignatureVerifier
 try:
     from .config import settings
     from .services.reassignment import get_request_config, handle_request
-    from .services.slack_service import EMOJI_ERROR, SlackService
 except ImportError:
     from config import settings
     from services.reassignment import get_request_config, handle_request
-    from services.slack_service import EMOJI_ERROR, SlackService
 
-_slack = SlackService()
+try:
+    from shared.slack_service import EMOJI_ERROR, SlackService
+except ImportError:
+    _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    from shared.slack_service import EMOJI_ERROR, SlackService
+
+_slack = SlackService(settings.slack_bot_token)
 
 logging.basicConfig(
     level=logging.INFO,

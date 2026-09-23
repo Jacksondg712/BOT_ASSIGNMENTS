@@ -17,10 +17,6 @@
   },
 
   "salesforce": {
-    "_comment": "Canal de Slack donde llegan las solicitudes de reasignación Salesforce",
-    "request_channel_id": "",
-    "test_channel_id": "",
-
     "base_url": "https://your-instance.my.salesforce.com",
     "login_url": "https://login.salesforce.com",
     "api_version": "v61.0",

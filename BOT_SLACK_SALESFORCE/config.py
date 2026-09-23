@@ -37,9 +37,6 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     #  CONFIGURACIÓN — valores desde app_config.json (sin env necesario)  #
     # ------------------------------------------------------------------ #
-    slack_salesforce_request_channel_id: str = _cfg.get("request_channel_id", "")
-    slack_test_channel_id: str = _cfg.get("test_channel_id", "")
-
     salesforce_base_url: str = _cfg.get("base_url", "https://your-instance.my.salesforce.com")
     salesforce_login_url: str = _cfg.get("login_url", "https://login.salesforce.com")
     salesforce_api_version: str = _cfg.get("api_version", "v61.0")

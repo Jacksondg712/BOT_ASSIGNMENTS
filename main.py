@@ -152,22 +152,16 @@ async def slack_events(request: Request, background_tasks: BackgroundTasks):
 
 
 def _get_slack_signing_secret() -> str:
-    salesforce_secret = salesforce_settings.slack_signing_secret.strip()
-    apollo_secret = apollo_settings.slack_signing_secret.strip()
-    secrets = [secret for secret in (salesforce_secret, apollo_secret) if secret]
+    # Ambos bots comparten siempre el mismo Slack App, por lo tanto el mismo
+    # SLACK_SIGNING_SECRET. Se usa el de Salesforce como fuente unica.
+    secret = salesforce_settings.slack_signing_secret.strip() or apollo_settings.slack_signing_secret.strip()
 
-    if not secrets:
+    if not secret:
         raise RuntimeError(
             "Configura SLACK_SIGNING_SECRET como variable de entorno (SLACK_SIGNING_SECRET)."
         )
 
-    if len(set(secrets)) > 1:
-        logger.warning(
-            "Los SLACK_SIGNING_SECRET de Salesforce y Apollo son diferentes. "
-            "Se usara el de BOT_SLACK_SALESFORCE para validar el endpoint raiz."
-        )
-
-    return salesforce_secret or apollo_secret
+    return secret
 
 
 _verifier_instance: Optional[SignatureVerifier] = None

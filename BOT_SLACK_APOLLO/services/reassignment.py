@@ -1,6 +1,8 @@
 ﻿import asyncio
 import logging
+import os as _os
 import re
+import sys as _sys
 import unicodedata
 from typing import List, Optional
 
@@ -9,18 +11,24 @@ try:
     from ..models.schemas import ReassignmentResult
     from ..utils.url_parser import build_apollo_url, extract_apollo_records
     from .apollo_client import ApolloClient
-    from .slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
 except ImportError:
     from config import settings
     from models.schemas import ReassignmentResult
     from services.apollo_client import ApolloClient
-    from services.slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
     from utils.url_parser import build_apollo_url, extract_apollo_records
+
+try:
+    from shared.slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
+except ImportError:
+    _root = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    from shared.slack_service import EMOJI_ERROR, EMOJI_REVIEWING, EMOJI_SUCCESS, SlackService
 
 logger = logging.getLogger(__name__)
 
 apollo = ApolloClient()
-slack_svc = SlackService()
+slack_svc = SlackService(settings.slack_bot_token)
 
 _MAX_CONCURRENT = 5
 _TRIGGER_TEXT = "Tipo de Solicitud: Reasignacion de contacto Apollo"
