@@ -18,7 +18,7 @@ _cfg = _load("apollo")
 
 class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
-    #  SECRETOS — deben estar en variables de entorno (Vercel / .env)     #
+    #  SECRETOS — deben estar en variables de entorno (.env raiz / sistema)     #
     #  Default "" permite que el módulo importe aunque falten vars        #
     #  (necesario para que Slack pueda verificar la URL del endpoint).    #
     # ------------------------------------------------------------------ #
@@ -41,7 +41,13 @@ class Settings(BaseSettings):
     apollo_test_owner_email: str = _cfg.get("test_owner_email", "")
 
     class Config:
-        env_file = Path(__file__).with_name(".env")
+        # Orden de carga: .env raiz (servidor) y luego .env de la carpeta del bot
+        # (compatibilidad con el setup anterior; si existe, tiene prioridad).
+        # Las variables de entorno reales del sistema siempre ganan.
+        env_file = (
+            Path(__file__).parent.parent / ".env",
+            Path(__file__).with_name(".env"),
+        )
         extra = "ignore"
 
 

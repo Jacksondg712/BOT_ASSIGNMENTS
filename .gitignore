@@ -23,3 +23,12 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+# ngrok (se instala aparte en el servidor, no se versiona)
+ngrok.exe
+ngrok
+ngrok.yml
+
+# Logs del servidor local
+logs/
+*.log

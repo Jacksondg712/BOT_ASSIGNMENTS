@@ -22,7 +22,7 @@ fco_allowed_assignee_titles: list = _json.loads(_fco_path.read_text(encoding="ut
 
 class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
-    #  SECRETOS — deben estar en variables de entorno (Vercel / .env)     #
+    #  SECRETOS — deben estar en variables de entorno (.env raiz / sistema)     #
     # ------------------------------------------------------------------ #
     slack_bot_token: str = ""
     slack_signing_secret: str = ""
@@ -52,7 +52,13 @@ class Settings(BaseSettings):
     sales_test_owner_name: str = _cfg.get("test_owner_name", "")
 
     class Config:
-        env_file = Path(__file__).with_name(".env")
+        # Orden de carga: .env raiz (servidor) y luego .env de la carpeta del bot
+        # (compatibilidad con el setup anterior; si existe, tiene prioridad).
+        # Las variables de entorno reales del sistema siempre ganan.
+        env_file = (
+            Path(__file__).parent.parent / ".env",
+            Path(__file__).with_name(".env"),
+        )
         extra = "ignore"
 
 
